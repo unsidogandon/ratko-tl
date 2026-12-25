@@ -2,9 +2,10 @@
 Simple HTML -> Telegram entity parser.
 """
 from collections import deque
-from html import escape
+from html import escape, unescape
 from html.parser import HTMLParser
 import datetime
+import re
 from typing import Iterable, Tuple, List
 
 from ..helpers import add_surrogate, del_surrogate, within_surrogate, strip_text
@@ -20,59 +21,88 @@ from ..tl.types import (
 
 CUSTOM_EMOJIS = True  # Can be disabled externally
 
+_SIMPLE_TAG_ENTITIES = {
+    'strong': MessageEntityBold,
+    'b': MessageEntityBold,
+    'em': MessageEntityItalic,
+    'i': MessageEntityItalic,
+    'tg-spoiler': MessageEntitySpoiler,
+    'u': MessageEntityUnderline,
+    'del': MessageEntityStrike,
+    's': MessageEntityStrike,
+}
+_DATE_FLAGS = (
+    ('relative', 'relative'),
+    ('short_time', 'short-time'),
+    ('long_time', 'long-time'),
+    ('short_date', 'short-date'),
+    ('long_date', 'long-date'),
+    ('day_of_week', 'day-of-week'),
+)
+
 
 class HTMLToTelegramParser(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.text = ''
+        self._text_parts = []
+        self._text_len = 0
         self.entities = []
         self._building_entities = {}
-        self._open_tags = deque()
-        self._open_tags_meta = deque()
+        self._open_tags = []
+        self._open_tags_meta = []
+
+    @property
+    def text(self):
+        return ''.join(self._text_parts)
+
+    @text.setter
+    def text(self, value):
+        self._text_parts = [value] if value else []
+        self._text_len = len(value)
 
     def handle_starttag(self, tag, attrs):
-        self._open_tags.appendleft(tag)
-        self._open_tags_meta.appendleft(None)
+        self._open_tags.append(tag)
+        self._open_tags_meta.append(None)
 
-        attrs = dict(attrs)
-        EntityType = None
-        args = {}
-        if tag == 'strong' or tag == 'b':
-            EntityType = MessageEntityBold
-        elif tag == 'em' or tag == 'i':
-            EntityType = MessageEntityItalic
-        elif tag == 'tg-spoiler':
-            EntityType = MessageEntitySpoiler
-        elif tag == 'u':
-            EntityType = MessageEntityUnderline
-        elif tag == 'del' or tag == 's':
-            EntityType = MessageEntityStrike
-        elif tag == 'blockquote':
+        EntityType = _SIMPLE_TAG_ENTITIES.get(tag)
+        if EntityType is not None:
+            if tag not in self._building_entities:
+                self._building_entities[tag] = EntityType(
+                    offset=self._text_len,
+                    length=0,
+                )
+            return
+
+        args = None
+        if tag == 'blockquote':
             EntityType = MessageEntityBlockquote
-            if 'expandable' in attrs:
-                args['collapsed'] = True
+            if attrs:
+                for k, _ in attrs:
+                    if k == 'expandable':
+                        args = {'collapsed': True}
+                        break
         elif tag == 'code':
-            try:
-                # If we're in the middle of a <pre> tag, this <code> tag is
-                # probably intended for syntax highlighting.
-                #
-                # Syntax highlighting is set with
-                #     <code class='language-...'>codeblock</code>
-                # inside <pre> tags
-                pre = self._building_entities['pre']
-                try:
-                    pre.language = attrs['class'][len('language-'):]
-                except KeyError:
-                    pass
-            except KeyError:
-                EntityType = MessageEntityCode
+            pre = self._building_entities.get('pre')
+            if pre is not None:
+                if attrs:
+                    for k, v in reversed(attrs):
+                        if k == 'class':
+                            if v is not None:
+                                pre.language = v[len('language-'):]
+                            break
+                return
+            EntityType = MessageEntityCode
         elif tag == 'pre':
             EntityType = MessageEntityPre
-            args['language'] = ''
+            args = {'language': ''}
         elif tag == 'a':
-            try:
-                url = attrs['href']
-            except KeyError:
+            url = None
+            if attrs:
+                for k, v in reversed(attrs):
+                    if k == 'href':
+                        url = v
+                        break
+            if url is None:
                 return
             if url.startswith('mailto:'):
                 url = url[len('mailto:'):]
@@ -82,65 +112,253 @@ class HTMLToTelegramParser(HTMLParser):
                     EntityType = MessageEntityUrl
                 else:
                     EntityType = MessageEntityTextUrl
-                    args['url'] = del_surrogate(url)
+                    args = {'url': del_surrogate(url)}
                     url = None
-            self._open_tags_meta.popleft()
-            self._open_tags_meta.appendleft(url)
+            self._open_tags_meta[-1] = url
         elif tag == 'tg-emoji':
-            try:
-                emoji_id = int(attrs['emoji-id'])
-            except (KeyError, ValueError):
+            raw_id = None
+            if attrs:
+                for k, v in reversed(attrs):
+                    if k == 'emoji-id':
+                        raw_id = v
+                        break
+            if raw_id is None:
                 return
-
+            try:
+                emoji_id = int(raw_id)
+            except ValueError:
+                return
             EntityType = MessageEntityCustomEmoji
-            args['document_id'] = emoji_id
+            args = {'document_id': emoji_id}
         elif tag == 'emoji' and CUSTOM_EMOJIS:
-            try:
-                emoji_id = int(attrs['document_id'])
-            except (KeyError, ValueError):
+            raw_id = None
+            if attrs:
+                for k, v in reversed(attrs):
+                    if k == 'document_id':
+                        raw_id = v
+                        break
+            if raw_id is None:
                 return
-
+            try:
+                emoji_id = int(raw_id)
+            except ValueError:
+                return
             EntityType = MessageEntityCustomEmoji
-            args['document_id'] = emoji_id
+            args = {'document_id': emoji_id}
         elif tag == 'date':
+            attrs_dict = dict(attrs)
             try:
-                args['date'] = datetime.datetime.fromisoformat(attrs['date'])
+                dt = datetime.datetime.fromisoformat(attrs_dict['date'])
             except (KeyError, ValueError):
                 return
-
             EntityType = MessageEntityFormattedDate
-            for flag in ('relative', 'short_time', 'long_time', 'short_date',
-                         'long_date', 'day_of_week'):
-                args[flag] = flag.replace('_', '-') in attrs
+            args = {'date': dt}
+            for flag, attr_name in _DATE_FLAGS:
+                args[flag] = attr_name in attrs_dict
 
         if EntityType and tag not in self._building_entities:
-            self._building_entities[tag] = EntityType(
-                offset=len(self.text),
-                # The length will be determined when closing the tag.
-                length=0,
-                **args)
+            if args:
+                self._building_entities[tag] = EntityType(
+                    offset=self._text_len,
+                    length=0,
+                    **args)
+            else:
+                self._building_entities[tag] = EntityType(
+                    offset=self._text_len,
+                    length=0)
 
     def handle_data(self, text):
-        previous_tag = self._open_tags[0] if len(self._open_tags) > 0 else ''
-        if previous_tag == 'a':
-            url = self._open_tags_meta[0]
+        if self._open_tags and self._open_tags[-1] == 'a':
+            url = self._open_tags_meta[-1]
             if url:
                 text = url
 
-        for tag, entity in self._building_entities.items():
-            entity.length += len(text)
+        n = len(text)
+        if self._building_entities:
+            for entity in self._building_entities.values():
+                entity.length += n
 
-        self.text += text
+        self._text_parts.append(text)
+        self._text_len += n
 
     def handle_endtag(self, tag):
-        try:
-            self._open_tags.popleft()
-            self._open_tags_meta.popleft()
-        except IndexError:
-            pass
+        if self._open_tags:
+            self._open_tags.pop()
+            self._open_tags_meta.pop()
         entity = self._building_entities.pop(tag, None)
         if entity:
             self.entities.append(entity)
+
+
+_SPECIAL_HTML_RE = re.compile(r"<(?:!|\?|script\b|style\b|textarea\b|title\b)", re.IGNORECASE)
+_FAST_TAG_RE = re.compile(
+    r"<(/?)([a-zA-Z][a-zA-Z0-9:-]*)(?:\s+([^\s<>\"'][^<>\"']*(?:\"[^\"]*\"|'[^']*'[^<>\"']*)*))?(/?)\s*>"
+)
+_ATTR_RE = re.compile(
+    r"([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+)))?"
+)
+
+
+def _parse_attrs_fast(raw: str):
+    if not raw:
+        return {}
+    out = {}
+    for m in _ATTR_RE.finditer(raw):
+        val = m.group(2)
+        if val is None:
+            val = m.group(3)
+        if val is None:
+            val = m.group(4)
+        if val is not None and "&" in val:
+            val = unescape(val)
+        out[m.group(1).lower()] = val
+    return out
+
+
+def _fast_parse_html(src: str):
+    if _SPECIAL_HTML_RE.search(src):
+        return None
+
+    text_parts = []
+    text_len = 0
+    entities = []
+    building = {}
+    open_tags = []
+    open_meta = []
+    simple_map = _SIMPLE_TAG_ENTITIES
+    custom_emojis = CUSTOM_EMOJIS
+    last = 0
+
+    for m in _FAST_TAG_RE.finditer(src):
+        start = m.start()
+        if start > last:
+            data = src[last:start]
+            if "<" in data:
+                return None
+            if "&" in data:
+                data = unescape(data)
+            if open_tags and open_tags[-1] == "a":
+                url = open_meta[-1]
+                if url:
+                    data = url
+            n = len(data)
+            if building:
+                for ent in building.values():
+                    ent.length += n
+            text_parts.append(data)
+            text_len += n
+
+        raw_attrs = m.group(3)
+        if m.group(4) or (raw_attrs is not None and raw_attrs.rstrip().endswith("/")):
+            # self-closing <tag/> or <tag attr/>: let HTMLParser handle start+end
+            return None
+
+        tag = m.group(2).lower()
+        if m.group(1):  # closing tag
+            if open_tags:
+                open_tags.pop()
+                open_meta.pop()
+            ent = building.pop(tag, None)
+            if ent is not None:
+                entities.append(ent)
+        else:
+            open_tags.append(tag)
+            open_meta.append(None)
+
+            EntityType = simple_map.get(tag)
+            if EntityType is not None:
+                if tag not in building:
+                    building[tag] = EntityType(offset=text_len, length=0)
+            else:
+                args = None
+                if tag == "blockquote":
+                    EntityType = MessageEntityBlockquote
+                    if raw_attrs and "expandable" in _parse_attrs_fast(raw_attrs):
+                        args = {"collapsed": True}
+                elif tag == "code":
+                    pre = building.get("pre")
+                    if pre is not None:
+                        if raw_attrs:
+                            cls_val = _parse_attrs_fast(raw_attrs).get("class")
+                            if cls_val is not None:
+                                pre.language = cls_val[len("language-"):]
+                        EntityType = None
+                    else:
+                        EntityType = MessageEntityCode
+                elif tag == "pre":
+                    EntityType = MessageEntityPre
+                    args = {"language": ""}
+                elif tag == "a":
+                    attrs = _parse_attrs_fast(raw_attrs) if raw_attrs else {}
+                    url = attrs.get("href")
+                    if url is not None:
+                        if url.startswith("mailto:"):
+                            url = url[len("mailto:"):]
+                            EntityType = MessageEntityEmail
+                        else:
+                            if m.group(0) == url:
+                                EntityType = MessageEntityUrl
+                            else:
+                                EntityType = MessageEntityTextUrl
+                                args = {"url": del_surrogate(url)}
+                                url = None
+                        open_meta[-1] = url
+                elif tag == "tg-emoji":
+                    if raw_attrs:
+                        raw_id = _parse_attrs_fast(raw_attrs).get("emoji-id")
+                        if raw_id is not None:
+                            try:
+                                EntityType = MessageEntityCustomEmoji
+                                args = {"document_id": int(raw_id)}
+                            except ValueError:
+                                EntityType = None
+                elif tag == "emoji" and custom_emojis:
+                    if raw_attrs:
+                        raw_id = _parse_attrs_fast(raw_attrs).get("document_id")
+                        if raw_id is not None:
+                            try:
+                                EntityType = MessageEntityCustomEmoji
+                                args = {"document_id": int(raw_id)}
+                            except ValueError:
+                                EntityType = None
+                elif tag == "date":
+                    attrs = _parse_attrs_fast(raw_attrs) if raw_attrs else {}
+                    raw_dt = attrs.get("date")
+                    if raw_dt is not None:
+                        try:
+                            dt = datetime.datetime.fromisoformat(raw_dt)
+                            EntityType = MessageEntityFormattedDate
+                            args = {"date": dt}
+                            for flag, attr_name in _DATE_FLAGS:
+                                args[flag] = attr_name in attrs
+                        except ValueError:
+                            EntityType = None
+
+                if EntityType is not None and tag not in building:
+                    if args:
+                        building[tag] = EntityType(offset=text_len, length=0, **args)
+                    else:
+                        building[tag] = EntityType(offset=text_len, length=0)
+
+        last = m.end()
+
+    if last < len(src):
+        data = src[last:]
+        if "<" in data:
+            return None
+        if "&" in data:
+            data = unescape(data)
+        if open_tags and open_tags[-1] == "a":
+            url = open_meta[-1]
+            if url:
+                data = url
+        n = len(data)
+        if building:
+            for ent in building.values():
+                ent.length += n
+        text_parts.append(data)
+
+    return "".join(text_parts), entities
 
 
 def parse(html: str) -> Tuple[str, List[TypeMessageEntity]]:
@@ -153,13 +371,22 @@ def parse(html: str) -> Tuple[str, List[TypeMessageEntity]]:
     """
     if not html:
         return html, []
+    if '<' not in html and '&' not in html:
+        return html.strip(), []
 
-    parser = HTMLToTelegramParser()
-    parser.feed(add_surrogate(html))
-    text = strip_text(parser.text, parser.entities)
-    parser.entities.reverse()
-    parser.entities.sort(key=lambda entity: entity.offset)
-    return del_surrogate(text), parser.entities
+    surrogated = add_surrogate(html)
+    fast = _fast_parse_html(surrogated)
+    if fast is not None:
+        raw_text, entities = fast
+    else:
+        parser = HTMLToTelegramParser()
+        parser.feed(surrogated)
+        raw_text, entities = parser.text, parser.entities
+
+    text = strip_text(raw_text, entities)
+    entities.reverse()
+    entities.sort(key=lambda entity: entity.offset)
+    return del_surrogate(text), entities
 
 
 ENTITY_TO_FORMATTER = {
@@ -223,16 +450,32 @@ def unparse(text: str, entities: Iterable[TypeMessageEntity]) -> str:
             insert_at.append((e, -i, delimiter[1]))
 
     insert_at.sort(key=lambda t: (t[0], t[1]))
-    next_escape_bound = len(text)
-    while insert_at:
-        # Same logic as markdown.py
-        at, _, what = insert_at.pop()
-        while within_surrogate(text, at):
-            at += 1
+    text_len = len(text)
+    if insert_at and (insert_at[0][0] < 0 or insert_at[-1][0] > text_len):
+        # Malformed out-of-bounds offset: preserve legacy concatenation semantics
+        next_escape_bound = text_len
+        while insert_at:
+            at, _, what = insert_at.pop()
+            while within_surrogate(text, at):
+                at += 1
 
-        text = text[:at] + what + escape(text[at:next_escape_bound]) + text[next_escape_bound:]
+            text = text[:at] + what + escape(text[at:next_escape_bound]) + text[next_escape_bound:]
+            next_escape_bound = at
+
+        text = escape(text[:next_escape_bound]) + text[next_escape_bound:]
+        return del_surrogate(text)
+
+    parts = []
+    next_escape_bound = text_len
+    for at, _, what in reversed(insert_at):
+        while within_surrogate(text, at, length=text_len):
+            at += 1
+        if at < next_escape_bound:
+            parts.append(escape(text[at:next_escape_bound]))
+        parts.append(what)
         next_escape_bound = at
 
-    text = escape(text[:next_escape_bound]) + text[next_escape_bound:]
-
-    return del_surrogate(text)
+    if next_escape_bound > 0:
+        parts.append(escape(text[:next_escape_bound]))
+    parts.reverse()
+    return del_surrogate(''.join(parts))

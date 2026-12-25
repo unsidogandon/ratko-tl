@@ -42,6 +42,12 @@ class MemorySession(Session):
 
         self._files = {}
         self._entities = set()
+        self._entities_by_id = {}
+        self._entities_by_username = {}
+        self._entities_by_phone = {}
+        self._entities_by_name = {}
+        self._entities_indexed_ref = self._entities
+        self._entities_indexed_len = 0
         self._update_states = {}
 
     def set_dc(self, dc_id, server_address, port):
@@ -159,60 +165,98 @@ class MemorySession(Session):
                 rows.append(row)
         return rows
 
+    def _rebuild_entity_indices(self):
+        by_id = {}
+        by_username = {}
+        by_phone = {}
+        by_name = {}
+        for row in self._entities:
+            eid, ehash, username, phone, name = row
+            pair = (eid, ehash)
+            by_id[eid] = pair
+            if username is not None:
+                by_username[username] = pair
+            if phone is not None:
+                by_phone[phone] = pair
+            if name is not None:
+                by_name[name] = pair
+        self._entities_by_id = by_id
+        self._entities_by_username = by_username
+        self._entities_by_phone = by_phone
+        self._entities_by_name = by_name
+        self._entities_indexed_ref = self._entities
+        self._entities_indexed_len = len(self._entities)
+
+    def _ensure_entity_indices(self):
+        if (
+            self._entities_indexed_ref is not self._entities
+            or len(self._entities) != self._entities_indexed_len
+        ):
+            self._rebuild_entity_indices()
+
     def process_entities(self, tlo):
-        self._entities |= set(self._entities_to_rows(tlo))
+        rows = self._entities_to_rows(tlo)
+        if not rows:
+            return
+        self._ensure_entity_indices()
+        entities = self._entities
+        by_id = self._entities_by_id
+        by_username = self._entities_by_username
+        by_phone = self._entities_by_phone
+        by_name = self._entities_by_name
+        for row in rows:
+            entities.add(row)
+            eid, ehash, username, phone, name = row
+            pair = (eid, ehash)
+            by_id[eid] = pair
+            if username is not None:
+                by_username[username] = pair
+            if phone is not None:
+                by_phone[phone] = pair
+            if name is not None:
+                by_name[name] = pair
+        self._entities_indexed_len = len(entities)
 
     def get_entity_rows_by_phone(self, phone):
-        try:
-            return next(
-                (id, hash)
-                for id, hash, _, found_phone, _ in self._entities
-                if found_phone == phone
-            )
-        except StopIteration:
-            pass
+        self._ensure_entity_indices()
+        if phone is None:
+            for eid, ehash, _, found_phone, _ in self._entities:
+                if found_phone is None:
+                    return (eid, ehash)
+            return None
+        return self._entities_by_phone.get(phone)
 
     def get_entity_rows_by_username(self, username):
-        try:
-            return next(
-                (id, hash)
-                for id, hash, found_username, _, _ in self._entities
-                if found_username == username
-            )
-        except StopIteration:
-            pass
+        self._ensure_entity_indices()
+        if username is None:
+            for eid, ehash, found_username, _, _ in self._entities:
+                if found_username is None:
+                    return (eid, ehash)
+            return None
+        return self._entities_by_username.get(username)
 
     def get_entity_rows_by_name(self, name):
-        try:
-            return next(
-                (id, hash)
-                for id, hash, _, _, found_name in self._entities
-                if found_name == name
-            )
-        except StopIteration:
-            pass
+        self._ensure_entity_indices()
+        if name is None:
+            for eid, ehash, _, _, found_name in self._entities:
+                if found_name is None:
+                    return (eid, ehash)
+            return None
+        return self._entities_by_name.get(name)
 
     def get_entity_rows_by_id(self, id, exact=True):
-        try:
-            if exact:
-                return next(
-                    (found_id, hash)
-                    for found_id, hash, _, _, _ in self._entities
-                    if found_id == id
-                )
-            else:
-                ids = (
-                    utils.get_peer_id(PeerUser(id)),
-                    utils.get_peer_id(PeerChat(id)),
-                    utils.get_peer_id(PeerChannel(id)),
-                )
-                return next(
-                    (found_id, hash)
-                    for found_id, hash, _, _, _ in self._entities
-                    if found_id in ids
-                )
-        except StopIteration:
-            pass
+        self._ensure_entity_indices()
+        by_id = self._entities_by_id
+        if exact:
+            return by_id.get(id)
+        row = by_id.get(id)
+        if row is not None:
+            return row
+        bare = id if (0 < id <= 9999999999) else utils.resolve_id(id)[0]
+        row = by_id.get(-bare)
+        if row is not None:
+            return row
+        return by_id.get(-(1000000000000 + bare))
 
     def get_input_entity(self, key):
         try:

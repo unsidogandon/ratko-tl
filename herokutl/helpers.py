@@ -39,18 +39,32 @@ def ensure_parent_dir_exists(file_path):
 
 
 _SMP_PATTERN = re.compile(r"[\U00010000-\U0010ffff]")
+_SURROGATE_CACHE = {}
 
 
 def _surrogate_pair(match):
-    value = ord(match.group(0)) - 0x10000
-    return chr(0xD800 + (value >> 10)) + chr(0xDC00 + (value & 0x3FF))
+    ch = match.group(0)
+    pair = _SURROGATE_CACHE.get(ch)
+    if pair is None:
+        value = ord(ch) - 0x10000
+        pair = chr(0xD800 + (value >> 10)) + chr(0xDC00 + (value & 0x3FF))
+        if len(_SURROGATE_CACHE) >= 4096:
+            _SURROGATE_CACHE.clear()
+        _SURROGATE_CACHE[ch] = pair
+    return pair
 
 
 def add_surrogate(text):
+    if text.isascii():
+        return text
+    if len(text.encode("utf-16", "surrogatepass")) == len(text) * 2 + 2:
+        return text
     return _SMP_PATTERN.sub(_surrogate_pair, text)
 
 
 def del_surrogate(text):
+    if text.isascii():
+        return text
     return text.encode("utf-16", "surrogatepass").decode("utf-16")
 
 
@@ -58,11 +72,9 @@ def within_surrogate(text, index, *, length=None):
     """
     `True` if ``index`` is within a surrogate (before and after it, not at!).
     """
-    if length is None:
-        length = len(text)
-
+    limit = len(text) if length is None else length
     return (
-        1 < index < len(text)  # in bounds
+        1 < index < limit  # in bounds
         and "\ud800" <= text[index - 1] <= "\udbff"  # previous is
         and "\ud800" <= text[index] <= "\udfff"  # current is
     )
@@ -85,60 +97,40 @@ def strip_text(text, entities):
     text = text.rstrip()
     len_final = len(text)
 
-    for i in reversed(range(len(entities))):
-        e = entities[i]
-        if e.length == 0:
-            del entities[i]
+    if left_offset == 0 and len_final == len_ori:
+        if all(
+            0 <= e.offset and e.length > 0 and e.offset + e.length <= len_final
+            for e in entities
+        ):
+            return text
+
+    kept = []
+    for e in entities:
+        length = e.length
+        if length == 0:
             continue
 
-        if e.offset + e.length > left_offset:
-            if e.offset >= left_offset:
-                #  0 1|2 3 4 5       |       0 1|2 3 4 5
-                #     ^     ^        |          ^
-                #   lo(2)  o(5)      |      o(2)/lo(2)
-                e.offset -= left_offset
-                #     |0 1 2 3       |          |0 1 2 3
-                #           ^        |          ^
-                #     o=o-lo(3=5-2)  |    o=o-lo(0=2-2)
-            else:
-                # e.offset < left_offset and e.offset + e.length > left_offset
-                #  0 1 2 3|4 5 6 7 8 9 10
-                #   ^     ^           ^
-                #  o(1) lo(4)      o+l(1+9)
-                e.length = e.offset + e.length - left_offset
-                e.offset = 0
-                #         |0 1 2 3 4 5 6
-                #         ^           ^
-                #        o(0)  o+l=0+o+l-lo(6=0+6=0+1+9-4)
+        offset = e.offset
+        end = offset + length
+        if end <= left_offset:
+            continue
+
+        if offset >= left_offset:
+            offset -= left_offset
+            e.offset = offset
         else:
-            # e.offset + e.length <= left_offset
-            #   0 1 2 3|4 5
-            #  ^       ^
-            # o(0)   o+l(4)
-            #        lo(4)
-            del entities[i]
-            continue
+            length = end - left_offset
+            offset = 0
+            e.length = length
+            e.offset = 0
 
-        if e.offset + e.length <= len_final:
-            # |0 1 2 3 4 5 6 7 8 9
-            #   ^                 ^
-            #  o(1)       o+l(1+9)/lf(10)
+        if offset >= len_final:
             continue
-        if e.offset >= len_final:
-            # |0 1 2 3 4
-            #           ^
-            #       o(5)/lf(5)
-            del entities[i]
-        else:
-            # e.offset < len_final and e.offset + e.length > len_final
-            # |0 1 2 3 4 5 (6) (7) (8) (9)
-            #   ^         ^           ^
-            #  o(1)     lf(6)      o+l(1+8)
-            e.length = len_final - e.offset
-            # |0 1 2 3 4 5
-            #   ^         ^
-            #  o(1) o+l=o+lf-o=lf(6=1+5=1+6-1)
+        if offset + length > len_final:
+            e.length = len_final - offset
+        kept.append(e)
 
+    entities[:] = kept
     return text
 
 

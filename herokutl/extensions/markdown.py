@@ -36,18 +36,24 @@ DEFAULT_URL_FORMAT = "[{0}]({1})"
 _DELIM_RE_CACHE = {}
 
 
-def _get_delim_re(delimiters):
+def _get_delim_info(delimiters):
     key = frozenset(delimiters.items())
     cached = _DELIM_RE_CACHE.get(key)
     if cached is None:
-        cached = re.compile(
+        delim_re = re.compile(
             "|".join(
                 "({})".format(re.escape(k))
                 for k in sorted(delimiters, key=len, reverse=True)
             )
         )
+        delim_chars = frozenset(ch for k in delimiters for ch in k)
+        cached = (delim_re, delim_chars)
         _DELIM_RE_CACHE[key] = cached
     return cached
+
+
+def _get_delim_re(delimiters):
+    return _get_delim_info(delimiters)[0]
 
 
 def overlap(a, b, x, y):
@@ -77,119 +83,192 @@ def parse(message, delimiters=None, url_re=None):
             return message, []
         delimiters = DEFAULT_DELIMITERS
 
-    # Build a regex to efficiently test all delimiters at once.
-    # Note that the largest delimiter should go first, we don't
-    # want ``` to be interpreted as a single back-tick in a code block.
-    # Compiled once per distinct delimiter set (DEFAULT_DELIMITERS may be
-    # mutated by the application, so the cache is keyed by content).
-    delim_re = _get_delim_re(delimiters)
+    delim_re, delim_chars = _get_delim_info(delimiters)
 
-    # Cannot use a for loop because we need to skip some indices
+    message = add_surrogate(message)
+    msg_len = len(message)
+    out_parts = []
+    out_len = 0
+    cursor = 0
     i = 0
     result = []
+    active = []  # entities in `result` with offset + length > current output pos
+    is_default_url_re = url_re is DEFAULT_URL_RE
 
-    # Work on byte level with the utf-16le encoding to get the offsets right.
-    # The offset will just be half the index we're at.
-    message = add_surrogate(message)
+    # Cached regex searches valid while `message` is unchanged
+    delim_m = None
+    delim_searched_from = -1
+    url_m = None
+    url_searched_from = -1
+    url_exhausted = not url_re
 
-    # Jump straight to the next position where either pattern can start
-    # instead of probing both regexes at every single character (which
-    # dominated the parse cost for long messages). Semantics are those of
-    # the previous per-character probing: at any position the delimiter
-    # is tried first, and a delimiter that matched but is unclosed also
-    # suppresses the URL check at that same position.
-    while i < len(message):
-        delim_m = delim_re.search(message, i)
-        url_m = url_re.search(message, i) if url_re else None
+    while i < msg_len:
+        if delim_searched_from == -1 or (delim_m is not None and delim_m.start() < i):
+            delim_m = delim_re.search(message, i)
+            delim_searched_from = i
 
-        if not delim_m and not url_m:
+        if not url_exhausted and (
+            url_searched_from == -1 or (url_m is not None and url_m.start() < i)
+        ):
+            url_m = url_re.search(message, i)
+            url_searched_from = i
+            if url_m is None:
+                url_exhausted = True
+
+        if delim_m is None and url_m is None:
             break
 
         # Ties are resolved in favour of the delimiter, mirroring the
         # original per-position check order
-        if delim_m and (not url_m or delim_m.start() <= url_m.start()):
+        if delim_m is not None and (url_m is None or delim_m.start() <= url_m.start()):
             i = delim_m.start()
-        else:
-            i = url_m.start()
-
-        m = delim_re.match(message, pos=i)
-
-        # Did we find some delimiter here at `i`?
-        if m:
-            delim = next(filter(None, m.groups()))
+            delim = delim_m.group(0)
+            dlen = len(delim)
 
             # +1 to avoid matching right after (e.g. "****")
-            end = message.find(delim, i + len(delim) + 1)
+            end = message.find(delim, i + dlen + 1)
 
-            # Did we find the earliest closing tag?
             if end != -1:
+                inner = message[i + dlen : end]
+                inner_len = end - i - dlen
+                ent_cls = delimiters[delim]
+                after_pos = end + dlen
+                is_code = ent_cls is MessageEntityCode or ent_cls is MessageEntityPre
 
-                # Remove the delimiter from the string
-                message = "".join(
-                    (
-                        message[:i],
-                        message[i + len(delim) : end],
-                        message[end + len(delim) :],
+                # Check if any active enclosing entity covers past `i`
+                cur_out_pos = out_len + (i - cursor)
+                if active:
+                    active = [e for e in active if e.offset + e.length > cur_out_pos]
+
+                # Safe zero-copy fast path: no active enclosing entity and nothing
+                # inside or at the boundary of `inner` can trigger a nested/merged match
+                can_fast_advance = not active and (
+                    is_code
+                    or (
+                        delim_re.search(inner) is None
+                        and (
+                            not url_re
+                            or (
+                                (url_m is None or url_m.start() >= end)
+                                and (not is_default_url_re or "[" not in inner)
+                            )
+                        )
+                        and (
+                            after_pos >= msg_len
+                            or (
+                                inner[-1] not in delim_chars
+                                and message[after_pos] not in delim_chars
+                                and not (
+                                    url_re
+                                    and (
+                                        not is_default_url_re
+                                        or (
+                                            inner[-1] == "]"
+                                            and message[after_pos] == "("
+                                        )
+                                    )
+                                )
+                            )
+                        )
                     )
                 )
 
-                # Check other affected entities
-                for ent in result:
-                    # If the end is after our start, it is affected
-                    if ent.offset + ent.length > i:
-                        # If the old start is before ours and the old end is after ours, we are fully enclosed
-                        if ent.offset <= i and ent.offset + ent.length >= end + len(
-                            delim
-                        ):
-                            ent.length -= len(delim) * 2
-                        else:
-                            ent.length -= len(delim)
+                if can_fast_advance:
+                    if i > cursor:
+                        out_parts.append(message[cursor:i])
+                        out_len += i - cursor
+                    ent_offset = out_len
+                    out_parts.append(inner)
+                    out_len += inner_len
+                    if ent_cls is MessageEntityPre:
+                        result.append(ent_cls(ent_offset, inner_len, ""))
+                    else:
+                        result.append(ent_cls(ent_offset, inner_len))
+                    cursor = after_pos
+                    i = after_pos
+                    continue
 
-                # Append the found entity
-                ent = delimiters[delim]
-                if ent == MessageEntityPre:
-                    result.append(ent(i, end - i - len(delim), ""))  # has 'lang'
+                # General path (nested formatting or boundary interaction):
+                # commit finalized prefix before `i` and rewrite only the tail
+                if i > cursor:
+                    out_parts.append(message[cursor:i])
+                    out_len += i - cursor
+
+                rel_end_old = end - i
+                # Adjust active enclosing entities (stored in global output coords)
+                for prev in active:
+                    if prev.offset <= out_len and prev.offset + prev.length >= out_len + rel_end_old + dlen:
+                        prev.length -= dlen * 2
+                    else:
+                        prev.length -= dlen
+
+                if ent_cls is MessageEntityPre:
+                    new_ent = ent_cls(out_len, inner_len, "")
                 else:
-                    result.append(ent(i, end - i - len(delim)))
+                    new_ent = ent_cls(out_len, inner_len)
+                result.append(new_ent)
 
-                # No nested entities inside code blocks
-                if ent in (MessageEntityCode, MessageEntityPre):
-                    i = end - len(delim)
+                if is_code:
+                    out_parts.append(inner)
+                    out_len += inner_len
+                    message = message[after_pos:]
+                    msg_len = len(message)
+                    cursor = 0
+                    i = 0
+                else:
+                    active.append(new_ent)
+                    message = inner + message[after_pos:]
+                    msg_len = len(message)
+                    cursor = 0
+                    i = 0
 
+                delim_m = None
+                delim_searched_from = -1
+                url_m = None
+                url_searched_from = -1
+                url_exhausted = not url_re
                 continue
 
-            # Unclosed delimiter: skip this position entirely (the URL
-            # pattern was not retried here originally either)
+            # Unclosed delimiter: skip this position entirely
             i += 1
             continue
 
-        m = url_re.match(message, pos=i)
-        if m:
-            # Replace the whole match with only the inline URL text.
-            message = "".join(
-                (message[: m.start()], m.group(1), message[m.end() :])
+        # URL match at url_m.start()
+        m = url_m
+        m_start = m.start()
+        m_end = m.end()
+        link_text = m.group(1)
+        link_len = len(link_text)
+        cur_out_pos = out_len + (m_start - cursor)
+
+        if active:
+            active = [e for e in active if e.offset + e.length > cur_out_pos]
+            delim_size = m_end - m_start - link_len
+            for prev in active:
+                prev.length -= delim_size
+
+        if m_start > cursor:
+            out_parts.append(message[cursor:m_start])
+            out_len += m_start - cursor
+        ent_offset = out_len
+        out_parts.append(link_text)
+        out_len += link_len
+
+        result.append(
+            MessageEntityTextUrl(
+                offset=ent_offset,
+                length=link_len,
+                url=del_surrogate(m.group(2)),
             )
+        )
+        cursor = m_end
+        i = m_end
 
-            delim_size = m.end() - m.start() - len(m.group(1))
-            for ent in result:
-                # If the end is after our start, it is affected
-                if ent.offset + ent.length > m.start():
-                    ent.length -= delim_size
-
-            result.append(
-                MessageEntityTextUrl(
-                    offset=m.start(),
-                    length=len(m.group(1)),
-                    url=del_surrogate(m.group(2)),
-                )
-            )
-            i += len(m.group(1))
-            continue
-
-        i += 1
-
-    message = strip_text(message, result)
-    return del_surrogate(message), result
+    if cursor < msg_len:
+        out_parts.append(message[cursor:])
+    final_msg = "".join(out_parts) if len(out_parts) != 1 else out_parts[0]
+    final_msg = strip_text(final_msg, result)
+    return del_surrogate(final_msg), result
 
 
 def unparse(text, entities, delimiters=None, url_fmt=None):
@@ -238,16 +317,25 @@ def unparse(text, entities, delimiters=None, url_fmt=None):
                 insert_at.append((e, -i, "]({})".format(url)))
 
     insert_at.sort(key=lambda t: (t[0], t[1]))
-    while insert_at:
-        at, _, what = insert_at.pop()
+    text_len = len(text)
+    if insert_at and (insert_at[0][0] < 0 or insert_at[-1][0] > text_len):
+        while insert_at:
+            at, _, what = insert_at.pop()
+            while within_surrogate(text, at):
+                at += 1
+            text = text[:at] + what + text[at:]
+        return del_surrogate(text)
 
-        # If we are in the middle of a surrogate nudge the position by -1.
-        # Otherwise we would end up with malformed text and fail to encode.
-        # For example of bad input: "Hi \ud83d\ude1c"
-        # https://en.wikipedia.org/wiki/UTF-16#U+010000_to_U+10FFFF
-        while within_surrogate(text, at):
+    parts = []
+    bound = text_len
+    for at, _, what in reversed(insert_at):
+        while within_surrogate(text, at, length=text_len):
             at += 1
-
-        text = text[:at] + what + text[at:]
-
-    return del_surrogate(text)
+        if at < bound:
+            parts.append(text[at:bound])
+        parts.append(what)
+        bound = at
+    if bound > 0:
+        parts.append(text[:bound])
+    parts.reverse()
+    return del_surrogate("".join(parts))

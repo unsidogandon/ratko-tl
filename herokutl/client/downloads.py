@@ -13,11 +13,34 @@ from .. import utils, helpers, errors, hints
 from ..requestiter import RequestIter
 from ..tl import TLObject, types, functions
 
-try:
-    import aiohttp
-    from yarl import URL
-except ImportError:
-    aiohttp = None
+aiohttp = None
+URL = None
+_WebDocumentResolver = None
+_AIOHTTP_CHECKED = False
+
+
+def _ensure_aiohttp():
+    global aiohttp, URL, _WebDocumentResolver, _AIOHTTP_CHECKED
+    if aiohttp is not None or _AIOHTTP_CHECKED:
+        return aiohttp
+    _AIOHTTP_CHECKED = True
+    try:
+        import aiohttp as _aiohttp
+        from yarl import URL as _URL
+    except ImportError:
+        return None
+    aiohttp = _aiohttp
+    URL = _URL
+
+    class _Resolver(_aiohttp.resolver.ThreadedResolver):
+        async def resolve(self, host, port=0, family=0):
+            results = await super().resolve(host, port, family)
+            for result in results:
+                _check_web_address(result["host"])
+            return results
+
+    _WebDocumentResolver = _Resolver
+    return aiohttp
 
 
 def _check_web_address(host):
@@ -31,20 +54,12 @@ def _check_web_address(host):
 
 
 def _validate_web_url(url):
+    _ensure_aiohttp()
     url = URL(url)
     if url.scheme not in ("http", "https") or not url.host or url.user is not None:
         raise ValueError("Invalid web document URL")
     _check_web_address(url.host)
     return url
-
-
-if aiohttp:
-    class _WebDocumentResolver(aiohttp.resolver.ThreadedResolver):
-        async def resolve(self, host, port=0, family=0):
-            results = await super().resolve(host, port, family)
-            for result in results:
-                _check_web_address(result["host"])
-            return results
 
 if typing.TYPE_CHECKING:
     from .telegramclient import TelegramClient
@@ -1087,7 +1102,7 @@ class DownloadMethods:
         """
         Specialized version of .download_media() for web documents.
         """
-        if not aiohttp:
+        if not _ensure_aiohttp():
             raise ValueError(
                 "Cannot download web documents without the aiohttp "
                 "dependency install it (pip install aiohttp)"
