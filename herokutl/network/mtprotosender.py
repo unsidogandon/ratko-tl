@@ -151,6 +151,8 @@ class MTProtoSender:
         }
 
         self._reconnect_task: Task[Any] | None = None
+        self._disconnect_started_at: float | None = None
+        self._last_disconnect_duration: float | None = None
 
     # Public API
 
@@ -165,6 +167,8 @@ class MTProtoSender:
 
             self._connection = connection
             await self._connect()
+            self._disconnect_started_at = None
+            self._last_disconnect_duration = None
             self._user_connected = True
             return True
 
@@ -396,6 +400,7 @@ class MTProtoSender:
 
             self._log.info("Disconnection from %s complete!", self._connection)
             self._connection = None
+            self._disconnect_started_at = None
 
         if self._disconnected and not self._disconnected.done():
             if error:
@@ -407,6 +412,8 @@ class MTProtoSender:
         """
         Cleanly disconnects and then reconnects.
         """
+        if self._disconnect_started_at is None:
+            self._disconnect_started_at = time.monotonic()
         self._log.info("Closing current connection to begin reconnect...")
         if self._connection is not None:
             await self._connection.disconnect()
@@ -469,6 +476,14 @@ class MTProtoSender:
                 self._send_queue.extend(self._pending_state.values())
                 self._pending_state.clear()
 
+                if self._disconnect_started_at is not None:
+                    self._last_disconnect_duration = max(
+                        0.0, time.monotonic() - self._disconnect_started_at
+                    )
+                    self._disconnect_started_at = None
+                else:
+                    self._last_disconnect_duration = None
+
                 if self._auto_reconnect_callback:
                     helpers.get_running_loop().create_task(
                         self._auto_reconnect_callback()
@@ -497,6 +512,8 @@ class MTProtoSender:
             # gets stuck.
             # TODO It still gets stuck? Investigate where and why.
             self._reconnecting = True
+            self._disconnect_started_at = time.monotonic()
+            self._last_disconnect_duration = None
             self._reconnect_task = helpers.get_running_loop().create_task(self._reconnect(error))
 
     def _keepalive_ping(self, rnd_id):

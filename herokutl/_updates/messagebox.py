@@ -21,8 +21,9 @@ import asyncio
 import datetime
 import time
 import logging
+import typing
 from enum import Enum
-from .session import SessionState, ChannelState
+from .session import SessionState, ChannelState, Entity, EntityType
 from ..tl import types as tl, functions as fn
 from ..helpers import get_running_loop
 
@@ -44,6 +45,10 @@ POSSIBLE_GAP_TIMEOUT = 0.5
 #
 # Documentation recommends 15 minutes without updates (https://core.telegram.org/api/updates).
 NO_UPDATES_TIMEOUT = 15 * 60
+
+# Initial delay (in seconds) before retrying a failed getDifference / getChannelDifference,
+# doubling on consecutive transient failures up to NO_UPDATES_TIMEOUT.
+DIFF_RETRY_BASE_DELAY = 15.0
 
 
 # object() but with a tag to make it easier to debug
@@ -177,6 +182,7 @@ class MessageBox:
         "next_deadline",
         "possible_gaps",
         "getting_diff_for",
+        "_diff_retry_counts",
     )
 
     def __init__(
@@ -209,9 +215,43 @@ class MessageBox:
         self.getting_diff_for = (
             set() if getting_diff_for is _sentinel else getting_diff_for
         )
+        self._diff_retry_counts: dict[object, int] = {}
+
+        if self.map and self.next_deadline not in self.map:
+            self._recompute_next_deadline()
 
         if __debug__:
             self._trace("MessageBox initialized")
+
+    def _recompute_next_deadline(self):
+        if not self.map:
+            self.next_deadline = None
+        else:
+            self.next_deadline = min(
+                self.map.items(), key=lambda entry_state: entry_state[1].deadline
+            )[0]
+
+    def _next_retry_delay(
+        self, entry: object, retry_after: typing.Optional[float] = None
+    ) -> float:
+        count = self._diff_retry_counts.get(entry, 0)
+        backoff = min(
+            DIFF_RETRY_BASE_DELAY * (2 ** min(count, 10)),
+            float(NO_UPDATES_TIMEOUT),
+        )
+        self._diff_retry_counts[entry] = count + 1
+        if retry_after is not None:
+            return max(backoff, float(retry_after))
+        return backoff
+
+    def reset(self):
+        self.map.clear()
+        self.date = epoch() + datetime.timedelta(seconds=1)
+        self.seq = NO_SEQ
+        self.next_deadline = None
+        self.possible_gaps.clear()
+        self.getting_diff_for.clear()
+        self._diff_retry_counts.clear()
 
     def _trace(self, msg, *args, **kwargs):
         # Calls to trace can't really be removed beforehand without some dark magic.
@@ -255,7 +295,8 @@ class MessageBox:
             session_state.date, tz=datetime.timezone.utc
         )
         self.seq = session_state.seq
-        self.next_deadline = ENTRY_ACCOUNT
+        self._diff_retry_counts.clear()
+        self._recompute_next_deadline()
 
     def session_state(self):
         """
@@ -295,7 +336,9 @@ class MessageBox:
             deadline = min(
                 deadline, *(gap.deadline for gap in self.possible_gaps.values())
             )
-        elif self.next_deadline in self.map:
+        if self.map and self.next_deadline not in self.map:
+            self._recompute_next_deadline()
+        if self.next_deadline in self.map:
             deadline = min(deadline, self.map[self.next_deadline].deadline)
 
         # asyncio's loop time precision only seems to be about 3 decimal places, so it's possible that
@@ -337,15 +380,11 @@ class MessageBox:
                 )
             self.map[entry].deadline = deadline
 
-        if self.next_deadline in entries:
-            # If the updated deadline was the closest one, recalculate the new minimum.
-            self.next_deadline = min(
-                self.map.items(), key=lambda entry_state: entry_state[1].deadline
-            )[0]
-        elif (
-            self.next_deadline in self.map
-            and deadline < self.map[self.next_deadline].deadline
-        ):
+        if self.next_deadline not in self.map or self.next_deadline in entries:
+            # If the updated deadline was the closest one (or next_deadline was invalid),
+            # recalculate the new minimum.
+            self._recompute_next_deadline()
+        elif deadline < self.map[self.next_deadline].deadline:
             # If the updated deadline is smaller than the next deadline, change the next deadline to be the new one.
             # Any entry will do, so the one from the last iteration is fine.
             self.next_deadline = entry
@@ -386,6 +425,7 @@ class MessageBox:
 
         self.date = state.date
         self.seq = state.seq
+        self._recompute_next_deadline()
 
     # Like [`MessageBox::set_state`], but for channels. Useful when getting dialogs.
     #
@@ -395,7 +435,12 @@ class MessageBox:
             self._trace("Trying to set channel state for %r: %r", id, pts)
 
         if id not in self.map:
-            self.map[id] = State(pts=pts, deadline=next_updates_deadline())
+            deadline = next_updates_deadline()
+            self.map[id] = State(pts=pts, deadline=deadline)
+            if self.next_deadline not in self.map:
+                self._recompute_next_deadline()
+            elif deadline < self.map[self.next_deadline].deadline:
+                self.next_deadline = id
 
     # Try to begin getting difference for the given entry.
     # Fails if the entry does not have a previously-known state that can be used to get its difference.
@@ -433,7 +478,8 @@ class MessageBox:
                 "Called end_get_diff on an entry which was not getting diff for"
             )
 
-        self.reset_deadlines({entry}, next_updates_deadline())
+        if entry in self.map:
+            self.reset_deadlines({entry}, next_updates_deadline())
         assert (
             entry not in self.possible_gaps
         ), "gaps shouldn't be created while getting difference"
@@ -606,15 +652,6 @@ class MessageBox:
                 )
             return update
 
-        # As soon as we receive an update of any form related to messages (has `PtsInfo`),
-        # the "no updates" period for that entry is reset.
-        #
-        # Build the `HashSet` to avoid calling `reset_deadline` more than once for the same entry.
-        #
-        # By the time this method returns, self.map will have an entry for which we can reset its deadline.
-        if reset_deadlines:
-            reset_deadlines.add(pts.entry)
-
         if pts.entry in self.getting_diff_for:
             # Note: early returning here also prevents gap from being inserted (which they should
             # not be while getting difference).
@@ -664,6 +701,12 @@ class MessageBox:
                         update,
                     )
 
+        # As soon as we accept a live update related to messages (has `PtsInfo`),
+        # the "no updates" period for that entry is reset unless it is currently
+        # waiting on a diff-retry backoff / FloodWait deadline.
+        if reset_deadlines is not None and pts.entry not in self._diff_retry_counts:
+            reset_deadlines.add(pts.entry)
+
         # In a channel, we may immediately receive:
         # * ReadChannelInbox (pts = X, pts_count = 0)
         # * NewChannelMessage (pts = X, pts_count = 1)
@@ -687,10 +730,15 @@ class MessageBox:
             # This is likely because the `pts` cannot be 0 (or it would fail with PERSISTENT_TIMESTAMP_EMPTY),
             # which forces the first update to be 1. But if we got difference with 1 and the second update
             # also used 1, we would miss it, so Telegram probably uses 2 to work around that.
+            deadline = next_updates_deadline()
             self.map[pts.entry] = State(
                 pts=(pts.pts - (0 if pts.pts_count else 1)) or 1,
-                deadline=next_updates_deadline(),
+                deadline=deadline,
             )
+            if self.next_deadline not in self.map:
+                self._recompute_next_deadline()
+            elif deadline < self.map[self.next_deadline].deadline:
+                self.next_deadline = pts.entry
 
         return update
 
@@ -750,10 +798,15 @@ class MessageBox:
             result = self.apply_difference_type(diff, chat_hashes)
         elif isinstance(diff, tl.updates.DifferenceTooLong):
             finish = True
-            self.map[ENTRY_ACCOUNT].pts = (
-                diff.pts
-            )  # the deadline will be reset once the diff ends
+            if ENTRY_ACCOUNT in self.map:
+                self.map[ENTRY_ACCOUNT].pts = (
+                    diff.pts
+                )  # the deadline will be reset once the diff ends
             result = [], [], []
+
+        if result is not None:
+            self._diff_retry_counts.pop(ENTRY_ACCOUNT, None)
+            self._diff_retry_counts.pop(ENTRY_SECRET, None)
 
         if finish:
             account = ENTRY_ACCOUNT in self.getting_diff_for
@@ -777,23 +830,58 @@ class MessageBox:
         diff,
         chat_hashes,
     ):
+        old_account_pts = (
+            self.map[ENTRY_ACCOUNT].pts if ENTRY_ACCOUNT in self.map else None
+        )
+        old_secret_qts = (
+            self.map[ENTRY_SECRET].pts if ENTRY_SECRET in self.map else None
+        )
         state = getattr(diff, "intermediate_state", None) or diff.state
         self.set_state(state, reset=False)
+        chat_hashes.extend(diff.users, diff.chats)
 
-        # diff.other_updates can contain things like UpdateChannelTooLong and UpdateNewChannelMessage.
-        # We need to process those as if they were socket updates to discard any we have already handled.
-        updates = []
-        self.process_updates(
-            tl.Updates(
-                updates=diff.other_updates,
-                users=diff.users,
-                chats=diff.chats,
-                date=epoch(),
-                seq=NO_SEQ,  # this way date is not used
-            ),
-            chat_hashes,
-            updates,
-        )
+        # Partition diff.other_updates:
+        # - Same-entry (ENTRY_ACCOUNT / ENTRY_SECRET) PTS updates cannot go through
+        #   process_updates/apply_pts_info because ENTRY_ACCOUNT/ENTRY_SECRET are still
+        #   in getting_diff_for, their local pts was already advanced by set_state(),
+        #   and diff.new_messages create PTS holes in diff.other_updates.
+        # - Foreign-entry (channel) updates, UpdateChannelTooLong, and PTS-less updates
+        #   continue through process_updates as usual.
+        same_entry_updates = []
+        foreign_updates = []
+        for u in diff.other_updates:
+            pts_info = PtsInfo.from_update(u)
+            if pts_info is not None and pts_info.entry in (
+                ENTRY_ACCOUNT,
+                ENTRY_SECRET,
+            ):
+                old_val = (
+                    old_account_pts
+                    if pts_info.entry == ENTRY_ACCOUNT
+                    else old_secret_qts
+                )
+                if (
+                    old_val is None
+                    or pts_info.pts > old_val
+                    or (pts_info.pts_count == 0 and pts_info.pts >= old_val)
+                ):
+                    same_entry_updates.append(u)
+            else:
+                foreign_updates.append(u)
+
+        updates = list(same_entry_updates)
+        if foreign_updates:
+            self.process_updates(
+                tl.Updates(
+                    updates=foreign_updates,
+                    users=diff.users,
+                    chats=diff.chats,
+                    date=epoch(),
+                    seq=NO_SEQ,  # this way date is not used
+                ),
+                chat_hashes,
+                updates,
+            )
 
         updates.extend(
             tl.UpdateNewMessage(
@@ -813,7 +901,7 @@ class MessageBox:
 
         return updates, diff.users, diff.chats
 
-    def end_difference(self):
+    def end_difference(self, retry_after: typing.Optional[float] = None):
         if __debug__:
             self._trace("Ending account difference")
 
@@ -825,11 +913,18 @@ class MessageBox:
                 "Should not be ending get difference when neither account or secret was diff was active"
             )
 
+        now = get_running_loop().time()
         # Both may be active if both expired at the same time.
         if account:
             self.end_get_diff(ENTRY_ACCOUNT)
+            delay = self._next_retry_delay(ENTRY_ACCOUNT, retry_after=retry_after)
+            if ENTRY_ACCOUNT in self.map:
+                self.reset_deadlines({ENTRY_ACCOUNT}, now + delay)
         if secret:
             self.end_get_diff(ENTRY_SECRET)
+            delay = self._next_retry_delay(ENTRY_SECRET, retry_after=retry_after)
+            if ENTRY_SECRET in self.map:
+                self.reset_deadlines({ENTRY_SECRET}, now + delay)
 
     # endregion Getting and applying account difference.
 
@@ -839,19 +934,42 @@ class MessageBox:
     def get_channel_difference(
         self,
         chat_hashes,
+        resolve_channel_hash=None,
     ):
         entry = next((id for id in self.getting_diff_for if isinstance(id, int)), None)
         if not entry:
             return None
 
         packed = chat_hashes.get(entry)
+        if not packed and resolve_channel_hash is not None:
+            try:
+                resolved = resolve_channel_hash(entry)
+            except Exception:
+                resolved = None
+            if isinstance(resolved, Entity):
+                chat_hashes.put(resolved)
+                packed = resolved
+            elif isinstance(resolved, int) and not isinstance(resolved, bool) and resolved:
+                packed = Entity(EntityType.CHANNEL, entry, resolved)
+                chat_hashes.put(packed)
+            else:
+                packed = chat_hashes.get(entry)
+
         if not packed:
             # Cannot get channel difference as we're missing its hash
-            # TODO we should probably log this
+            self._log.warning(
+                "Cannot get channel difference for %r: missing access_hash; dropping channel state",
+                entry,
+            )
             self.end_get_diff(entry)
             # Remove the outdated `pts` entry from the map so that the next update can correct
             # it. Otherwise, it will spam that the access hash is missing.
             self.map.pop(entry, None)
+            self._diff_retry_counts.pop(entry, None)
+            if self.next_deadline == entry or (
+                self.map and self.next_deadline not in self.map
+            ):
+                self._recompute_next_deadline()
             return None
 
         state = self.map.get(entry)
@@ -889,38 +1007,72 @@ class MessageBox:
         self.possible_gaps.pop(entry, None)
 
         if isinstance(diff, tl.updates.ChannelDifferenceEmpty):
-            assert diff.final
+            self._diff_retry_counts.pop(entry, None)
             self.end_get_diff(entry)
-            self.map[entry].pts = diff.pts
+            if entry in self.map:
+                self.map[entry].pts = diff.pts
+                self.reset_channel_deadline(entry, diff.timeout)
             return [], [], []
         elif isinstance(diff, tl.updates.ChannelDifferenceTooLong):
-            assert diff.final
-            self.map[entry].pts = diff.dialog.pts
+            self._diff_retry_counts.pop(entry, None)
+            self.end_get_diff(entry)
+            dialog_pts = getattr(diff.dialog, "pts", None)
+            if dialog_pts is not None and entry in self.map:
+                self.map[entry].pts = dialog_pts
             chat_hashes.extend(diff.users, diff.chats)
-            self.reset_channel_deadline(entry, diff.timeout)
+            if entry in self.map:
+                self.reset_channel_deadline(entry, diff.timeout)
             # This `diff` has the "latest messages and corresponding chats", but it would
             # be strange to give the user only partial changes of these when they would
             # expect all updates to be fetched. Instead, nothing is returned.
             return [], [], []
         elif isinstance(diff, tl.updates.ChannelDifference):
+            self._diff_retry_counts.pop(entry, None)
+            old_pts = self.map[entry].pts if entry in self.map else None
             if diff.final:
                 self.end_get_diff(entry)
 
-            self.map[entry].pts = diff.pts
+            if entry in self.map:
+                self.map[entry].pts = diff.pts
+            else:
+                deadline = next_updates_deadline()
+                self.map[entry] = State(pts=diff.pts, deadline=deadline)
+                if self.next_deadline not in self.map:
+                    self._recompute_next_deadline()
+                elif deadline < self.map[self.next_deadline].deadline:
+                    self.next_deadline = entry
             chat_hashes.extend(diff.users, diff.chats)
 
-            updates = []
-            self.process_updates(
-                tl.Updates(
-                    updates=diff.other_updates,
-                    users=diff.users,
-                    chats=diff.chats,
-                    date=epoch(),
-                    seq=NO_SEQ,  # this way date is not used
-                ),
-                chat_hashes,
-                updates,
-            )
+            same_entry_updates = []
+            foreign_updates = []
+            for u in diff.other_updates:
+                if isinstance(u, tl.UpdateChannelTooLong):
+                    foreign_updates.append(u)
+                    continue
+                pts_info = PtsInfo.from_update(u)
+                if pts_info is not None and pts_info.entry == entry:
+                    if (
+                        old_pts is None
+                        or pts_info.pts > old_pts
+                        or (pts_info.pts_count == 0 and pts_info.pts >= old_pts)
+                    ):
+                        same_entry_updates.append(u)
+                else:
+                    foreign_updates.append(u)
+
+            updates = list(same_entry_updates)
+            if foreign_updates:
+                self.process_updates(
+                    tl.Updates(
+                        updates=foreign_updates,
+                        users=diff.users,
+                        chats=diff.chats,
+                        date=epoch(),
+                        seq=NO_SEQ,  # this way date is not used
+                    ),
+                    chat_hashes,
+                    updates,
+                )
 
             updates.extend(
                 tl.UpdateNewChannelMessage(
@@ -930,11 +1082,18 @@ class MessageBox:
                 )
                 for m in diff.new_messages
             )
-            self.reset_channel_deadline(entry, None)
+            if entry in self.map:
+                self.reset_channel_deadline(entry, diff.timeout)
 
             return updates, diff.users, diff.chats
 
-    def end_channel_difference(self, request, reason: PrematureEndReason, chat_hashes):
+    def end_channel_difference(
+        self,
+        request,
+        reason: PrematureEndReason,
+        chat_hashes,
+        retry_after: typing.Optional[float] = None,
+    ):
         entry = request.channel.channel_id
         if __debug__:
             self._trace("Ending channel difference for %r because %s", entry, reason)
@@ -943,11 +1102,19 @@ class MessageBox:
             # Temporary issues. End getting difference without updating the pts so we can retry later.
             self.possible_gaps.pop(entry, None)
             self.end_get_diff(entry)
+            delay = self._next_retry_delay(entry, retry_after=retry_after)
+            if entry in self.map:
+                self.reset_deadlines({entry}, get_running_loop().time() + delay)
         elif reason == PrematureEndReason.BANNED:
             # Banned in the channel. Forget its state since we can no longer fetch updates from it.
             self.possible_gaps.pop(entry, None)
             self.end_get_diff(entry)
-            del self.map[entry]
+            self.map.pop(entry, None)
+            self._diff_retry_counts.pop(entry, None)
+            if self.next_deadline == entry or (
+                self.map and self.next_deadline not in self.map
+            ):
+                self._recompute_next_deadline()
         else:
             raise RuntimeError("Unknown reason to end channel difference")
 

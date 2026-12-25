@@ -24,7 +24,7 @@ except ImportError as e:
 from .. import events, utils, errors
 from ..events.common import EventBuilder, EventCommon
 from ..tl import types, functions
-from .._updates import GapError, PrematureEndReason
+from .._updates import Entity, EntityType, GapError, PrematureEndReason
 from ..helpers import get_running_loop
 from ..version import __version__
 
@@ -33,6 +33,7 @@ if typing.TYPE_CHECKING:
 
 
 Callback = typing.Callable[[typing.Any], typing.Any]
+_BRIEF_DISCONNECT_CATCH_UP_SECONDS = 120.0
 
 
 class UpdateMethods:
@@ -268,6 +269,24 @@ class UpdateMethods:
     def _get_difference_timeout(self: "TelegramClient") -> float:
         return max(90, self.flood_sleep_threshold + 30)
 
+    def _resolve_channel_hash(
+        self: "TelegramClient", channel_id: int
+    ):  # skip maybe_async
+        if self.session is None:
+            return None
+        try:
+            entity = self.session.get_input_entity(
+                types.PeerChannel(channel_id)
+            )  # skip maybe_async
+        except (ValueError, OperationalError):
+            return None
+        if not isinstance(entity, (types.InputPeerChannel, types.InputChannel)):
+            return None
+        access_hash = getattr(entity, "access_hash", None)
+        if access_hash:
+            return Entity(EntityType.CHANNEL, channel_id, access_hash)
+        return None
+
     async def _update_loop(self: "TelegramClient"):
         # If the MessageBox is not empty, the account had to be logged-in to fill in its state.
         # This flag is used to propagate the "you got logged-out" error up (but getting logged-out
@@ -332,7 +351,7 @@ class UpdateMethods:
                     except (
                         errors.ServerError,
                         errors.TimedOutError,
-                        errors.FloodWaitError,
+                        errors.FloodError,
                         ValueError,
                     ) as e:
                         # Telegram is having issues
@@ -340,7 +359,12 @@ class UpdateMethods:
                             "Cannot get difference since Telegram is having issues: %s",
                             type(e).__name__,
                         )
-                        self._message_box.end_difference()
+                        retry_after = (
+                            getattr(e, "seconds", None)
+                            if isinstance(e, errors.FloodError)
+                            else None
+                        )
+                        self._message_box.end_difference(retry_after=retry_after)
                         continue
                     except (errors.UnauthorizedError, errors.AuthKeyError) as e:
                         # Not logged in or broken authorization key, can't get difference
@@ -371,7 +395,12 @@ class UpdateMethods:
                             f"in Telethon v{__version__} in that it could be handled better, but it's unlikely): %s",
                             e,
                         )
-                        self._message_box.end_difference()
+                        retry_after = (
+                            getattr(e, "seconds", None)
+                            if isinstance(e, errors.FloodError)
+                            else None
+                        )
+                        self._message_box.end_difference(retry_after=retry_after)
                         continue
                     except asyncio.TimeoutError:
                         self._log[__name__].warning(
@@ -404,7 +433,8 @@ class UpdateMethods:
                     continue
 
                 get_diff = self._message_box.get_channel_difference(
-                    self._mb_entity_cache
+                    self._mb_entity_cache,
+                    resolve_channel_hash=self._resolve_channel_hash,
                 )
                 if get_diff:
                     self._log[__name__].debug(
@@ -451,7 +481,7 @@ class UpdateMethods:
                         errors.PersistentTimestampInvalidError,
                         errors.ServerError,
                         errors.TimedOutError,
-                        errors.FloodWaitError,
+                        errors.FloodError,
                         ValueError,
                     ) as e:
                         # According to Telegram's docs:
@@ -476,10 +506,16 @@ class UpdateMethods:
                             get_diff.channel.channel_id,
                             type(e).__name__,
                         )
+                        retry_after = (
+                            getattr(e, "seconds", None)
+                            if isinstance(e, errors.FloodError)
+                            else None
+                        )
                         self._message_box.end_channel_difference(
                             get_diff,
                             PrematureEndReason.TEMPORARY_SERVER_ISSUES,
                             self._mb_entity_cache,
+                            retry_after=retry_after,
                         )
                         continue
                     except (errors.ChannelPrivateError, errors.ChannelInvalidError):
@@ -502,10 +538,16 @@ class UpdateMethods:
                             get_diff.channel.channel_id,
                             e,
                         )
+                        retry_after = (
+                            getattr(e, "seconds", None)
+                            if isinstance(e, errors.FloodError)
+                            else None
+                        )
                         self._message_box.end_channel_difference(
                             get_diff,
                             PrematureEndReason.TEMPORARY_SERVER_ISSUES,
                             self._mb_entity_cache,
+                            retry_after=retry_after,
                         )
                         continue
                     except asyncio.TimeoutError:
@@ -741,50 +783,54 @@ class UpdateMethods:
                     self._log[__name__].exception("Unhandled exception on %s", name)
 
     async def _handle_auto_reconnect(self: "TelegramClient"):
-        # TODO Catch-up
-        # For now we make a high-level request to let Telegram
-        # know we are still interested in receiving more updates.
+        # Snapshot disconnect duration before awaiting get_me() so concurrent
+        # reconnect state changes cannot alter the catch-up decision.
+        sender = getattr(self, "_sender", None)
+        disconnect_duration = (
+            getattr(sender, "_last_disconnect_duration", None)
+            if sender is not None
+            else None
+        )
+        if disconnect_duration is None and sender is not None:
+            started_at = getattr(sender, "_disconnect_started_at", None)
+            if started_at is not None:
+                disconnect_duration = max(0.0, time.monotonic() - started_at)
+
+        # Make a high-level request to let Telegram know we are still
+        # interested in receiving more updates.
         try:
-            await self.get_me()
+            me = await self.get_me()
         except Exception as e:
             self._log[__name__].warning(
-                "Error executing high-level request " "after reconnect: %s: %s",
+                "Error executing high-level request after reconnect: %s: %s",
                 type(e),
                 e,
             )
+            return
 
-        return
-        try:
-            self._log[__name__].info("Asking for the current state after reconnect...")
+        if self._no_updates or me is None:
+            return
 
-            # TODO consider:
-            # If there aren't many updates while the client is disconnected
-            # (I tried with up to 20), Telegram seems to send them without
-            # asking for them (via updates.getDifference).
-            #
-            # On disconnection, the library should probably set a "need
-            # difference" or "catching up" flag so that any new updates are
-            # ignored, and then the library should call updates.getDifference
-            # itself to fetch them.
-            #
-            # In any case (either there are too many updates and Telegram
-            # didn't send them, or there isn't a lot and Telegram sent them
-            # but we dropped them), we fetch the new difference to get all
-            # missed updates. I feel like this would be the best solution.
-
-            # If a disconnection occurs, the old known state will be
-            # the latest one we were aware of, so we can catch up since
-            # the most recent state we were aware of.
-            await self.catch_up()
-
-            self._log[__name__].info("Successfully fetched missed updates")
-        except errors.RPCError as e:
-            self._log[__name__].warning(
-                "Failed to get missed updates after " "reconnect: %r", e
+        should_catch_up = (
+            self._catch_up
+            or disconnect_duration is None
+            or disconnect_duration <= _BRIEF_DISCONNECT_CATCH_UP_SECONDS
+        )
+        if not should_catch_up:
+            self._log[__name__].info(
+                "Skipping catch_up after prolonged disconnect (%.1fs)",
+                disconnect_duration,
             )
+            return
+
+        try:
+            self._log[__name__].info(
+                "Catching up on missed updates after reconnect..."
+            )
+            await self.catch_up()
         except Exception:
             self._log[__name__].exception(
-                "Unhandled exception while getting update difference after reconnect"
+                "Unhandled exception while catching up after reconnect"
             )
 
     # endregion
