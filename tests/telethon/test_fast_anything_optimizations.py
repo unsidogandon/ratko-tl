@@ -237,11 +237,13 @@ def test_audit_regression_fixes():
     # Non-contiguous memoryview does not raise BufferError
     SecurityGate.check_serialized(memoryview(b"\x01\x00\x02\x00\x03\x00\x04\x00")[::2])
 
-    # 2. HTML self-closing tags with space/attrs & duplicate attrs match HTMLParser
+    # 2. HTML self-closing tags with space/attrs, duplicate attrs, and unquoted attrs with '='
     for raw in (
         '<a href="mailto:a@b.com">x<br />y</a>',
         '<a href="https://a.com" href="https://b.com">link</a>',
         '<tg-emoji emoji-id="123"/>text',
+        '<a href=https://example.com/?a=b&c=d>query</a>',
+        '<a href=https://example.com/?a=b>one</a>',
     ):
         p_fast, e_fast = html.parse(raw)
         parser = html.HTMLToTelegramParser()
@@ -250,6 +252,9 @@ def test_audit_regression_fixes():
         parser.entities.reverse()
         parser.entities.sort(key=lambda ent: ent.offset)
         assert (p_fast, e_fast) == (helpers.del_surrogate(txt), parser.entities)
+    t_uq, e_uq = html.parse("<a href=https://example.com/?a=b>click</a>")
+    assert t_uq == "click"
+    assert len(e_uq) == 1 and e_uq[0].url == "https://example.com/?a=b"
 
     # 3. html.unparse and markdown.unparse preserve legacy behavior on negative offsets
     assert isinstance(html.unparse("Я😀🔥a", [MessageEntityBold(-1, 3)]), str)

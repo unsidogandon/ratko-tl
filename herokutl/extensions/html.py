@@ -195,7 +195,7 @@ _FAST_TAG_RE = re.compile(
     r"<(/?)([a-zA-Z][a-zA-Z0-9:-]*)(?:\s+([^\s<>\"'][^<>\"']*(?:\"[^\"]*\"|'[^']*'[^<>\"']*)*))?(/?)\s*>"
 )
 _ATTR_RE = re.compile(
-    r"([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+)))?"
+    r"\s*([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'<>`]+)))?"
 )
 
 
@@ -203,15 +203,27 @@ def _parse_attrs_fast(raw: str):
     if not raw:
         return {}
     out = {}
-    for m in _ATTR_RE.finditer(raw):
+    pos = 0
+    n = len(raw)
+    match = _ATTR_RE.match
+    while pos < n:
+        if raw[pos].isspace():
+            pos += 1
+            continue
+        m = match(raw, pos)
+        if m is None:
+            return None
         val = m.group(2)
         if val is None:
             val = m.group(3)
         if val is None:
             val = m.group(4)
+            if val is not None and val.startswith("="):
+                return None
         if val is not None and "&" in val:
             val = unescape(val)
         out[m.group(1).lower()] = val
+        pos = m.end()
     return out
 
 
@@ -273,13 +285,20 @@ def _fast_parse_html(src: str):
                 args = None
                 if tag == "blockquote":
                     EntityType = MessageEntityBlockquote
-                    if raw_attrs and "expandable" in _parse_attrs_fast(raw_attrs):
-                        args = {"collapsed": True}
+                    if raw_attrs:
+                        attrs = _parse_attrs_fast(raw_attrs)
+                        if attrs is None:
+                            return None
+                        if "expandable" in attrs:
+                            args = {"collapsed": True}
                 elif tag == "code":
                     pre = building.get("pre")
                     if pre is not None:
                         if raw_attrs:
-                            cls_val = _parse_attrs_fast(raw_attrs).get("class")
+                            attrs = _parse_attrs_fast(raw_attrs)
+                            if attrs is None:
+                                return None
+                            cls_val = attrs.get("class")
                             if cls_val is not None:
                                 pre.language = cls_val[len("language-"):]
                         EntityType = None
@@ -290,6 +309,8 @@ def _fast_parse_html(src: str):
                     args = {"language": ""}
                 elif tag == "a":
                     attrs = _parse_attrs_fast(raw_attrs) if raw_attrs else {}
+                    if attrs is None:
+                        return None
                     url = attrs.get("href")
                     if url is not None:
                         if url.startswith("mailto:"):
@@ -305,7 +326,10 @@ def _fast_parse_html(src: str):
                         open_meta[-1] = url
                 elif tag == "tg-emoji":
                     if raw_attrs:
-                        raw_id = _parse_attrs_fast(raw_attrs).get("emoji-id")
+                        attrs = _parse_attrs_fast(raw_attrs)
+                        if attrs is None:
+                            return None
+                        raw_id = attrs.get("emoji-id")
                         if raw_id is not None:
                             try:
                                 EntityType = MessageEntityCustomEmoji
@@ -314,7 +338,10 @@ def _fast_parse_html(src: str):
                                 EntityType = None
                 elif tag == "emoji" and custom_emojis:
                     if raw_attrs:
-                        raw_id = _parse_attrs_fast(raw_attrs).get("document_id")
+                        attrs = _parse_attrs_fast(raw_attrs)
+                        if attrs is None:
+                            return None
+                        raw_id = attrs.get("document_id")
                         if raw_id is not None:
                             try:
                                 EntityType = MessageEntityCustomEmoji
@@ -323,6 +350,8 @@ def _fast_parse_html(src: str):
                                 EntityType = None
                 elif tag == "date":
                     attrs = _parse_attrs_fast(raw_attrs) if raw_attrs else {}
+                    if attrs is None:
+                        return None
                     raw_dt = attrs.get("date")
                     if raw_dt is not None:
                         try:
