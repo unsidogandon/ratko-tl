@@ -1,7 +1,115 @@
 import abc
 
+try:
+    import sqlite3
+
+    SQLiteError = sqlite3.Error
+except ImportError:
+    sqlite3 = None
+
+    class SQLiteError(Exception):
+        pass  # won't be created and thus never caught
+
+
 from ... import errors, utils
+from ..._updates.session import Entity, EntityType
 from ...tl import types
+
+
+def _is_valid_access_hash(access_hash):
+    return (
+        isinstance(access_hash, int)
+        and not isinstance(access_hash, bool)
+        and access_hash != 0
+    )
+
+
+def _resolve_input_peer(client, peer):
+    if isinstance(peer, bool):
+        return None
+
+    try:
+        peer = utils.get_peer(peer)
+    except TypeError:
+        return None
+
+    if isinstance(peer, types.PeerChat):
+        bare_id = utils.get_peer_id(peer, add_mark=False)
+        if bare_id <= 0:
+            return None
+        return types.InputPeerChat(bare_id)
+
+    if isinstance(peer, types.PeerChannel):
+        expected_input_type = types.InputPeerChannel
+    elif isinstance(peer, types.PeerUser):
+        expected_input_type = types.InputPeerUser
+    else:
+        return None
+
+    bare_id = utils.get_peer_id(peer, add_mark=False)
+    if bare_id <= 0:
+        return None
+    cache = getattr(client, "_mb_entity_cache", None)
+    cached = None
+    if cache is not None:
+        try:
+            cached = cache.get(bare_id)
+            input_peer = cached._as_input_peer() if cached is not None else None
+        except AttributeError:
+            cached = None
+            input_peer = None
+        if isinstance(input_peer, expected_input_type) and _is_valid_access_hash(
+            getattr(input_peer, "access_hash", None)
+        ):
+            return input_peer
+
+    session = getattr(client, "session", None)
+    if session is None:
+        return None
+
+    try:
+        entity = session.get_input_entity(peer)
+    except (ValueError, TypeError, AttributeError, SQLiteError):
+        return None
+
+    if isinstance(entity, types.InputChannel):
+        entity = types.InputPeerChannel(entity.channel_id, entity.access_hash)
+    elif isinstance(entity, types.InputUser):
+        entity = types.InputPeerUser(entity.user_id, entity.access_hash)
+    elif expected_input_type is types.InputPeerUser and isinstance(
+        entity, types.InputPeerSelf
+    ):
+        return entity
+
+    if not isinstance(entity, expected_input_type):
+        return None
+
+    access_hash = getattr(entity, "access_hash", None)
+    if not _is_valid_access_hash(access_hash):
+        return None
+
+    entity_id = (
+        entity.channel_id
+        if isinstance(entity, types.InputPeerChannel)
+        else entity.user_id
+    )
+    if entity_id != bare_id:
+        return None
+
+    if cache is not None and (
+        cached is None or not _is_valid_access_hash(getattr(cached, "hash", None))
+    ):
+        try:
+            entity_type = (
+                EntityType.CHANNEL
+                if isinstance(entity, types.InputPeerChannel)
+                else EntityType.USER
+            )
+            cache.put(Entity(entity_type, entity_id, access_hash))
+        except AttributeError:
+            pass
+
+    return entity
 
 
 class ChatGetter(abc.ABC):
@@ -66,12 +174,7 @@ class ChatGetter(abc.ABC):
         have enough information available.
         """
         if self._input_chat is None and self._chat_peer and self._client:
-            try:
-                self._input_chat = self._client._mb_entity_cache.get(
-                    utils.get_peer_id(self._chat_peer, add_mark=False)
-                )._as_input_peer()
-            except AttributeError:
-                pass
+            self._input_chat = _resolve_input_peer(self._client, self._chat_peer)
 
         return self._input_chat
 

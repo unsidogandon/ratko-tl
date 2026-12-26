@@ -1,6 +1,6 @@
 import abc
 
-from ... import utils
+from .chatgetter import _resolve_input_peer
 
 
 class SenderGetter(abc.ABC):
@@ -71,12 +71,7 @@ class SenderGetter(abc.ABC):
         find the input chat, or if the message a broadcast on a channel.
         """
         if self._input_sender is None and self._sender_id and self._client:
-            try:
-                self._input_sender = self._client._mb_entity_cache.get(
-                    utils.resolve_id(self._sender_id)[0]
-                )._as_input_peer()
-            except AttributeError:
-                pass
+            self._input_sender = _resolve_input_peer(self._client, self._sender_id)
         return self._input_sender
 
     async def get_input_sender(self):
