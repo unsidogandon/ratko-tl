@@ -1,0 +1,106 @@
+import os
+import tempfile
+import unittest
+
+from herokutl.crypto import AuthKey
+from herokutl.sessions import MemorySession, SQLiteSession
+
+
+class SessionTmpAuthKeyTests(unittest.TestCase):
+    def test_memory_session_auth_key_and_tmp_auth_key_are_independent(self):
+        session = MemorySession()
+        self.assertIsNone(session.auth_key)
+        self.assertIsNone(session.tmp_auth_key)
+
+        main_key = AuthKey(b"\x11" * 256)
+        tmp_key = AuthKey(b"\x22" * 256)
+
+        session.auth_key = main_key
+        self.assertIs(session.auth_key, main_key)
+        self.assertIsNone(session.tmp_auth_key)
+
+        session.tmp_auth_key = tmp_key
+        self.assertIs(session.auth_key, main_key)
+        self.assertIs(session.tmp_auth_key, tmp_key)
+        self.assertNotEqual(session.auth_key.key, session.tmp_auth_key.key)
+
+        # Replacing or clearing one must not disturb the other
+        new_main_key = AuthKey(b"\x33" * 256)
+        session.auth_key = new_main_key
+        self.assertIs(session.auth_key, new_main_key)
+        self.assertIs(session.tmp_auth_key, tmp_key)
+
+        session.tmp_auth_key = None
+        self.assertIs(session.auth_key, new_main_key)
+        self.assertIsNone(session.tmp_auth_key)
+
+    def test_sqlite_session_in_memory_auth_key_and_tmp_auth_key_are_independent(self):
+        session = SQLiteSession()
+        try:
+            main_key = AuthKey(b"\x44" * 256)
+            tmp_key = AuthKey(b"\x55" * 256)
+
+            session.set_dc(2, "149.154.167.51", 443)
+            session.auth_key = main_key
+            self.assertIs(session.auth_key, main_key)
+            self.assertIsNone(session.tmp_auth_key)
+
+            session.tmp_auth_key = tmp_key
+            self.assertIs(session.auth_key, main_key)
+            self.assertIs(session.tmp_auth_key, tmp_key)
+            self.assertEqual(session.auth_key.key, main_key.key)
+            self.assertEqual(session.tmp_auth_key.key, tmp_key.key)
+        finally:
+            session.close()
+
+    def test_sqlite_session_disk_roundtrip_tmp_auth_key(self):
+        main_key = AuthKey(b"\x66" * 256)
+        tmp_key = AuthKey(b"\x77" * 256)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Default: store_tmp_auth_key_on_disk=False keeps tmp_auth_key in memory only
+            path_default = os.path.join(tmpdir, "default_sess")
+            s1 = SQLiteSession(path_default)
+            try:
+                s1.set_dc(2, "149.154.167.51", 443)
+                s1.auth_key = main_key
+                s1.tmp_auth_key = tmp_key
+                self.assertIs(s1.auth_key, main_key)
+                self.assertIs(s1.tmp_auth_key, tmp_key)
+                s1.save()
+            finally:
+                s1.close()
+
+            s1_reopened = SQLiteSession(path_default)
+            try:
+                self.assertEqual(s1_reopened.auth_key.key, main_key.key)
+                self.assertIsNone(s1_reopened.tmp_auth_key.key)
+            finally:
+                s1_reopened.close()
+
+            # Opt-in: store_tmp_auth_key_on_disk=True persists both keys independently
+            path_persisted = os.path.join(tmpdir, "persisted_sess")
+            s2 = SQLiteSession(path_persisted, store_tmp_auth_key_on_disk=True)
+            try:
+                s2.set_dc(2, "149.154.167.51", 443)
+                s2.auth_key = main_key
+                s2.tmp_auth_key = tmp_key
+                self.assertIs(s2.auth_key, main_key)
+                self.assertIs(s2.tmp_auth_key, tmp_key)
+                s2.save()
+            finally:
+                s2.close()
+
+            s2_reopened = SQLiteSession(path_persisted, store_tmp_auth_key_on_disk=True)
+            try:
+                self.assertEqual(s2_reopened.auth_key.key, main_key.key)
+                self.assertEqual(s2_reopened.tmp_auth_key.key, tmp_key.key)
+                self.assertNotEqual(
+                    s2_reopened.auth_key.key, s2_reopened.tmp_auth_key.key
+                )
+            finally:
+                s2_reopened.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

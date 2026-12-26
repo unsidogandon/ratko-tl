@@ -183,6 +183,7 @@ class MessageBox:
         "possible_gaps",
         "getting_diff_for",
         "_diff_retry_counts",
+        "_diff_backoff_until",
     )
 
     def __init__(
@@ -216,6 +217,7 @@ class MessageBox:
             set() if getting_diff_for is _sentinel else getting_diff_for
         )
         self._diff_retry_counts: dict[object, int] = {}
+        self._diff_backoff_until: dict[object, float] = {}
 
         if self.map and self.next_deadline not in self.map:
             self._recompute_next_deadline()
@@ -231,15 +233,39 @@ class MessageBox:
                 self.map.items(), key=lambda entry_state: entry_state[1].deadline
             )[0]
 
+    @staticmethod
+    def _backoff_key(entry: object) -> object:
+        return ENTRY_ACCOUNT if entry in (ENTRY_ACCOUNT, ENTRY_SECRET) else entry
+
+    def _is_in_backoff(
+        self, entry: object, now: typing.Optional[float] = None
+    ) -> bool:
+        key = self._backoff_key(entry)
+        until = self._diff_backoff_until.get(key)
+        if until is None:
+            return False
+        if now is None:
+            now = get_running_loop().time()
+        if now < until:
+            return True
+        self._diff_backoff_until.pop(key, None)
+        return False
+
+    def _clear_diff_backoff(self, entry: object) -> None:
+        key = self._backoff_key(entry)
+        self._diff_retry_counts.pop(key, None)
+        self._diff_backoff_until.pop(key, None)
+
     def _next_retry_delay(
         self, entry: object, retry_after: typing.Optional[float] = None
     ) -> float:
-        count = self._diff_retry_counts.get(entry, 0)
+        key = self._backoff_key(entry)
+        count = self._diff_retry_counts.get(key, 0)
         backoff = min(
             DIFF_RETRY_BASE_DELAY * (2 ** min(count, 10)),
             float(NO_UPDATES_TIMEOUT),
         )
-        self._diff_retry_counts[entry] = count + 1
+        self._diff_retry_counts[key] = count + 1
         if retry_after is not None:
             return max(backoff, float(retry_after))
         return backoff
@@ -252,6 +278,7 @@ class MessageBox:
         self.possible_gaps.clear()
         self.getting_diff_for.clear()
         self._diff_retry_counts.clear()
+        self._diff_backoff_until.clear()
 
     def _trace(self, msg, *args, **kwargs):
         # Calls to trace can't really be removed beforehand without some dark magic.
@@ -296,6 +323,7 @@ class MessageBox:
         )
         self.seq = session_state.seq
         self._diff_retry_counts.clear()
+        self._diff_backoff_until.clear()
         self._recompute_next_deadline()
 
     def session_state(self):
@@ -329,7 +357,7 @@ class MessageBox:
         if self.getting_diff_for:
             return now
 
-        deadline = next_updates_deadline()
+        deadline = now + NO_UPDATES_TIMEOUT
 
         # Most of the time there will be zero or one gap in flight so finding the minimum is cheap.
         if self.possible_gaps:
@@ -345,25 +373,52 @@ class MessageBox:
         # we find the same number again on repeated calls. Without the "or equal" part we would log the
         # timeout for updates several times (it also makes sense to get difference if now is the deadline).
         if now >= deadline:
-            # Check all expired entries and add them to the list that needs getting difference.
-            self.getting_diff_for.update(
-                entry
-                for entry, gap in self.possible_gaps.items()
-                if now >= gap.deadline
-            )
-            self.getting_diff_for.update(
-                entry for entry, state in self.map.items() if now >= state.deadline
-            )
+            # Check all expired entries and add them to the list that needs getting difference,
+            # deferring any entry still within an active backoff / FloodWait window.
+            dropped_backed_off = False
+            for entry, gap in list(self.possible_gaps.items()):
+                if now >= gap.deadline:
+                    if self._is_in_backoff(entry, now):
+                        self.possible_gaps.pop(entry, None)
+                        dropped_backed_off = True
+                    else:
+                        self.getting_diff_for.add(entry)
 
-            if __debug__:
-                self._trace(
-                    "Deadlines met, now getting diff for %r", self.getting_diff_for
-                )
+            bumped_map_deadline = False
+            for entry, state in self.map.items():
+                if now >= state.deadline:
+                    if self._is_in_backoff(entry, now):
+                        state.deadline = self._diff_backoff_until[
+                            self._backoff_key(entry)
+                        ]
+                        bumped_map_deadline = True
+                    else:
+                        self.getting_diff_for.add(entry)
 
-            # When extending `getting_diff_for`, it's important to have the moral equivalent of
-            # `begin_get_diff` (that is, clear possible gaps if we're now getting difference).
-            for entry in self.getting_diff_for:
-                self.possible_gaps.pop(entry, None)
+            if bumped_map_deadline:
+                self._recompute_next_deadline()
+
+            if self.getting_diff_for:
+                if __debug__:
+                    self._trace(
+                        "Deadlines met, now getting diff for %r", self.getting_diff_for
+                    )
+
+                # When extending `getting_diff_for`, it's important to have the moral equivalent of
+                # `begin_get_diff` (that is, clear possible gaps if we're now getting difference).
+                for entry in self.getting_diff_for:
+                    self.possible_gaps.pop(entry, None)
+            elif dropped_backed_off or bumped_map_deadline:
+                # All expired deadlines belonged to backed-off entries; recompute the
+                # next future deadline so callers sleep instead of busy-looping.
+                deadline = now + NO_UPDATES_TIMEOUT
+                if self.possible_gaps:
+                    deadline = min(
+                        deadline,
+                        *(gap.deadline for gap in self.possible_gaps.values()),
+                    )
+                if self.next_deadline in self.map:
+                    deadline = min(deadline, self.map[self.next_deadline].deadline)
 
         return deadline
 
@@ -460,6 +515,16 @@ class MessageBox:
                     entry,
                     reason,
                 )
+            return
+
+        if self._is_in_backoff(entry):
+            self.possible_gaps.pop(entry, None)
+            self._log.debug(
+                "Deferring get difference for %r because %s (active backoff until %.3f)",
+                entry,
+                reason,
+                self._diff_backoff_until[self._backoff_key(entry)],
+            )
             return
 
         if __debug__:
@@ -675,6 +740,14 @@ class MessageBox:
                 return None
             elif local_pts + pts.pts_count < pts.pts:
                 # Possible gap
+                if self._is_in_backoff(pts.entry):
+                    if __debug__:
+                        self._trace(
+                            "Dropping gapped update with %r while entry is in diff backoff: %s",
+                            pts,
+                            update,
+                        )
+                    return None
                 # TODO store chats too?
                 if __debug__:
                     self._trace(
@@ -704,7 +777,10 @@ class MessageBox:
         # As soon as we accept a live update related to messages (has `PtsInfo`),
         # the "no updates" period for that entry is reset unless it is currently
         # waiting on a diff-retry backoff / FloodWait deadline.
-        if reset_deadlines is not None and pts.entry not in self._diff_retry_counts:
+        if (
+            reset_deadlines is not None
+            and self._backoff_key(pts.entry) not in self._diff_retry_counts
+        ):
             reset_deadlines.add(pts.entry)
 
         # In a channel, we may immediately receive:
@@ -805,8 +881,7 @@ class MessageBox:
             result = [], [], []
 
         if result is not None:
-            self._diff_retry_counts.pop(ENTRY_ACCOUNT, None)
-            self._diff_retry_counts.pop(ENTRY_SECRET, None)
+            self._clear_diff_backoff(ENTRY_ACCOUNT)
 
         if finish:
             account = ENTRY_ACCOUNT in self.getting_diff_for
@@ -914,17 +989,24 @@ class MessageBox:
             )
 
         now = get_running_loop().time()
-        # Both may be active if both expired at the same time.
+        # Both may be active if both expired at the same time; a single GetDifferenceRequest
+        # serves both ENTRY_ACCOUNT and ENTRY_SECRET, so share one backoff step across both.
         if account:
             self.end_get_diff(ENTRY_ACCOUNT)
-            delay = self._next_retry_delay(ENTRY_ACCOUNT, retry_after=retry_after)
-            if ENTRY_ACCOUNT in self.map:
-                self.reset_deadlines({ENTRY_ACCOUNT}, now + delay)
         if secret:
             self.end_get_diff(ENTRY_SECRET)
-            delay = self._next_retry_delay(ENTRY_SECRET, retry_after=retry_after)
-            if ENTRY_SECRET in self.map:
-                self.reset_deadlines({ENTRY_SECRET}, now + delay)
+
+        delay = self._next_retry_delay(ENTRY_ACCOUNT, retry_after=retry_after)
+        deadline = now + delay
+        self._diff_backoff_until[ENTRY_ACCOUNT] = deadline
+
+        entries_to_reset = set()
+        for entry in (ENTRY_ACCOUNT, ENTRY_SECRET):
+            self.possible_gaps.pop(entry, None)
+            if entry in self.map:
+                entries_to_reset.add(entry)
+        if entries_to_reset:
+            self.reset_deadlines(entries_to_reset, deadline)
 
     # endregion Getting and applying account difference.
 
@@ -965,7 +1047,7 @@ class MessageBox:
             # Remove the outdated `pts` entry from the map so that the next update can correct
             # it. Otherwise, it will spam that the access hash is missing.
             self.map.pop(entry, None)
-            self._diff_retry_counts.pop(entry, None)
+            self._clear_diff_backoff(entry)
             if self.next_deadline == entry or (
                 self.map and self.next_deadline not in self.map
             ):
@@ -1007,14 +1089,14 @@ class MessageBox:
         self.possible_gaps.pop(entry, None)
 
         if isinstance(diff, tl.updates.ChannelDifferenceEmpty):
-            self._diff_retry_counts.pop(entry, None)
+            self._clear_diff_backoff(entry)
             self.end_get_diff(entry)
             if entry in self.map:
                 self.map[entry].pts = diff.pts
                 self.reset_channel_deadline(entry, diff.timeout)
             return [], [], []
         elif isinstance(diff, tl.updates.ChannelDifferenceTooLong):
-            self._diff_retry_counts.pop(entry, None)
+            self._clear_diff_backoff(entry)
             self.end_get_diff(entry)
             dialog_pts = getattr(diff.dialog, "pts", None)
             if dialog_pts is not None and entry in self.map:
@@ -1027,7 +1109,7 @@ class MessageBox:
             # expect all updates to be fetched. Instead, nothing is returned.
             return [], [], []
         elif isinstance(diff, tl.updates.ChannelDifference):
-            self._diff_retry_counts.pop(entry, None)
+            self._clear_diff_backoff(entry)
             old_pts = self.map[entry].pts if entry in self.map else None
             if diff.final:
                 self.end_get_diff(entry)
@@ -1103,14 +1185,16 @@ class MessageBox:
             self.possible_gaps.pop(entry, None)
             self.end_get_diff(entry)
             delay = self._next_retry_delay(entry, retry_after=retry_after)
+            deadline = get_running_loop().time() + delay
+            self._diff_backoff_until[self._backoff_key(entry)] = deadline
             if entry in self.map:
-                self.reset_deadlines({entry}, get_running_loop().time() + delay)
+                self.reset_deadlines({entry}, deadline)
         elif reason == PrematureEndReason.BANNED:
             # Banned in the channel. Forget its state since we can no longer fetch updates from it.
             self.possible_gaps.pop(entry, None)
             self.end_get_diff(entry)
             self.map.pop(entry, None)
-            self._diff_retry_counts.pop(entry, None)
+            self._clear_diff_backoff(entry)
             if self.next_deadline == entry or (
                 self.map and self.next_deadline not in self.map
             ):

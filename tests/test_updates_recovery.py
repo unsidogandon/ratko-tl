@@ -20,8 +20,10 @@ from herokutl._updates.messagebox import (
     DIFF_RETRY_BASE_DELAY,
     ENTRY_ACCOUNT,
     ENTRY_SECRET,
+    GapError,
     NO_SEQ,
     NO_UPDATES_TIMEOUT,
+    POSSIBLE_GAP_TIMEOUT,
     PossibleGap,
     State,
 )
@@ -612,35 +614,64 @@ class MessageBoxRecoveryTests(unittest.TestCase):
 
         expected = [15.0, 30.0, 60.0, 120.0, 240.0, 480.0, 900.0, 900.0]
         for exp_delay in expected:
+            start = self.fake_loop.now
             self.mb.try_begin_get_diff(ENTRY_ACCOUNT, "test")
+            self.assertIn(ENTRY_ACCOUNT, self.mb.getting_diff_for)
             self.mb.end_difference()
+            expected_deadline = start + exp_delay
             self.assertEqual(
                 self.mb.map[ENTRY_ACCOUNT].deadline,
-                1000.0 + exp_delay,
+                expected_deadline,
+            )
+            self.assertEqual(
+                self.mb._diff_backoff_until[ENTRY_ACCOUNT],
+                expected_deadline,
             )
 
-        # Successful apply_difference resets backoff counter
+            # Before backoff expires, try_begin_get_diff must be blocked
+            self.fake_loop.now = expected_deadline - 0.1
+            self.mb.try_begin_get_diff(ENTRY_ACCOUNT, "too-early")
+            self.assertNotIn(ENTRY_ACCOUNT, self.mb.getting_diff_for)
+            self.assertIsNone(self.mb.get_difference())
+
+            # At backoff deadline, retry is permitted again (keeping retry count intact)
+            self.fake_loop.now = expected_deadline
+
+        # Successful apply_difference resets backoff counter and active backoff
         self.mb.try_begin_get_diff(ENTRY_ACCOUNT, "test")
         self.mb.apply_difference(
             tl.updates.DifferenceEmpty(date=_EPOCH_DT, seq=1), self.hashes
         )
         self.assertNotIn(ENTRY_ACCOUNT, self.mb._diff_retry_counts)
+        self.assertNotIn(ENTRY_ACCOUNT, self.mb._diff_backoff_until)
 
+        now_after_reset = self.fake_loop.now
         self.mb.try_begin_get_diff(ENTRY_ACCOUNT, "test")
         self.mb.end_difference()
         self.assertEqual(
             self.mb.map[ENTRY_ACCOUNT].deadline,
-            1000.0 + DIFF_RETRY_BASE_DELAY,
+            now_after_reset + DIFF_RETRY_BASE_DELAY,
         )
 
         # FloodWait retry_after overrides smaller backoff
+        self.fake_loop.now = now_after_reset + DIFF_RETRY_BASE_DELAY
+        flood_start = self.fake_loop.now
         self.mb.try_begin_get_diff(ENTRY_ACCOUNT, "flood")
         self.mb.end_difference(retry_after=120.0)
-        self.assertEqual(self.mb.map[ENTRY_ACCOUNT].deadline, 1120.0)
+        self.assertEqual(self.mb.map[ENTRY_ACCOUNT].deadline, flood_start + 120.0)
+        self.assertEqual(
+            self.mb._diff_backoff_until[ENTRY_ACCOUNT], flood_start + 120.0
+        )
 
-        # reset() clears retry counters
+        # Blocked before FloodWait deadline
+        self.fake_loop.now = flood_start + 60.0
+        self.mb.try_begin_get_diff(ENTRY_ACCOUNT, "during-flood")
+        self.assertNotIn(ENTRY_ACCOUNT, self.mb.getting_diff_for)
+
+        # reset() clears retry counters and backoff windows
         self.mb.reset()
         self.assertEqual(self.mb._diff_retry_counts, {})
+        self.assertEqual(self.mb._diff_backoff_until, {})
 
     def test_channel_diff_backoff_flood_wait_and_banned_cleanup(self):
         channel_id = 700
@@ -654,13 +685,27 @@ class MessageBoxRecoveryTests(unittest.TestCase):
         )
 
         for exp_delay in (15.0, 30.0):
+            start = self.fake_loop.now
             self.mb.try_begin_get_diff(channel_id, "tmp")
+            self.assertIn(channel_id, self.mb.getting_diff_for)
             self.mb.end_channel_difference(
                 req, PrematureEndReason.TEMPORARY_SERVER_ISSUES, self.hashes
             )
-            self.assertEqual(self.mb.map[channel_id].deadline, 2000.0 + exp_delay)
+            expected_deadline = start + exp_delay
+            self.assertEqual(self.mb.map[channel_id].deadline, expected_deadline)
+            self.assertEqual(
+                self.mb._diff_backoff_until[channel_id], expected_deadline
+            )
+
+            # Blocked before backoff deadline
+            self.fake_loop.now = expected_deadline - 1.0
+            self.mb.try_begin_get_diff(channel_id, "too-early")
+            self.assertNotIn(channel_id, self.mb.getting_diff_for)
+
+            self.fake_loop.now = expected_deadline
 
         # retry_after > NO_UPDATES_TIMEOUT must still be respected in full
+        flood_start = self.fake_loop.now
         self.mb.try_begin_get_diff(channel_id, "flood")
         self.mb.end_channel_difference(
             req,
@@ -668,15 +713,337 @@ class MessageBoxRecoveryTests(unittest.TestCase):
             self.hashes,
             retry_after=1500.0,
         )
-        self.assertEqual(self.mb.map[channel_id].deadline, 3500.0)
+        self.assertEqual(self.mb.map[channel_id].deadline, flood_start + 1500.0)
+        self.assertEqual(
+            self.mb._diff_backoff_until[channel_id], flood_start + 1500.0
+        )
 
-        # BANNED clears channel retry count and map entry
+        # Blocked before retry_after expires
+        self.fake_loop.now = flood_start + 500.0
+        self.mb.try_begin_get_diff(channel_id, "during-flood")
+        self.assertNotIn(channel_id, self.mb.getting_diff_for)
+
+        # Advance to deadline, then BANNED clears channel retry count, backoff, and map entry
+        self.fake_loop.now = flood_start + 1500.0
         self.mb.try_begin_get_diff(channel_id, "ban")
         self.mb.end_channel_difference(
             req, PrematureEndReason.BANNED, self.hashes
         )
         self.assertNotIn(channel_id, self.mb.map)
         self.assertNotIn(channel_id, self.mb._diff_retry_counts)
+        self.assertNotIn(channel_id, self.mb._diff_backoff_until)
+
+    def test_channel_too_long_during_active_backoff_is_deferred_until_deadline(self):
+        channel_id = 800
+        self.fake_loop.now = 1000.0
+        self.mb.try_set_channel_state(channel_id, 20)
+        self.hashes.put(Entity(EntityType.CHANNEL, channel_id, 88888))
+        req = fn.updates.GetChannelDifferenceRequest(
+            channel=tl.InputChannel(channel_id, 88888),
+            filter=tl.ChannelMessagesFilterEmpty(),
+            pts=20,
+            limit=100,
+        )
+
+        self.mb.try_begin_get_diff(channel_id, "initial")
+        self.mb.end_channel_difference(
+            req,
+            PrematureEndReason.TEMPORARY_SERVER_ISSUES,
+            self.hashes,
+            retry_after=60.0,
+        )
+        self.assertEqual(self.mb._diff_backoff_until[channel_id], 1060.0)
+
+        # UpdateChannelTooLong during active FloodWait must NOT bypass backoff
+        self.fake_loop.now = 1010.0
+        out = []
+        self.mb.process_updates(
+            tl.Updates(
+                updates=[tl.UpdateChannelTooLong(channel_id=channel_id, pts=50)],
+                users=[],
+                chats=[],
+                date=_EPOCH_DT,
+                seq=NO_SEQ,
+            ),
+            self.hashes,
+            out,
+        )
+        self.assertEqual(out, [])
+        self.assertNotIn(channel_id, self.mb.getting_diff_for)
+        self.assertIsNone(self.mb.get_channel_difference(self.hashes))
+        self.assertEqual(self.mb.check_deadlines(), 1060.0)
+
+        # Once backoff expires, check_deadlines() promotes the channel
+        self.fake_loop.now = 1060.0
+        deadline = self.mb.check_deadlines()
+        self.assertLessEqual(deadline, 1060.0)
+        self.assertIn(channel_id, self.mb.getting_diff_for)
+        retry_req = self.mb.get_channel_difference(self.hashes)
+        self.assertIsInstance(retry_req, fn.updates.GetChannelDifferenceRequest)
+
+        # After successful apply_channel_difference, normal triggers work immediately
+        self.mb.apply_channel_difference(
+            retry_req,
+            tl.updates.ChannelDifferenceEmpty(pts=50, final=True, timeout=30),
+            self.hashes,
+        )
+        self.assertNotIn(channel_id, self.mb._diff_retry_counts)
+        self.assertNotIn(channel_id, self.mb._diff_backoff_until)
+        self.mb.process_updates(
+            tl.Updates(
+                updates=[tl.UpdateChannelTooLong(channel_id=channel_id, pts=55)],
+                users=[],
+                chats=[],
+                date=_EPOCH_DT,
+                seq=NO_SEQ,
+            ),
+            self.hashes,
+            [],
+        )
+        self.assertIn(channel_id, self.mb.getting_diff_for)
+
+    def test_account_updates_too_long_and_seq_gap_during_backoff_deferred(self):
+        self.fake_loop.now = 1000.0
+        self.mb.set_state(
+            tl.updates.State(pts=10, qts=5, date=_EPOCH_DT, seq=10, unread_count=0),
+            reset=False,
+        )
+        self.mb.try_begin_get_diff(ENTRY_ACCOUNT, "initial")
+        self.mb.end_difference(retry_after=90.0)
+        self.assertEqual(self.mb._diff_backoff_until[ENTRY_ACCOUNT], 1090.0)
+
+        self.fake_loop.now = 1005.0
+        # UpdatesTooLong (also emitted by catch_up()) raises GapError but stays deferred
+        with self.assertRaises(GapError):
+            self.mb.process_updates(tl.UpdatesTooLong(), self.hashes, [])
+        self.assertNotIn(ENTRY_ACCOUNT, self.mb.getting_diff_for)
+        self.assertIsNone(self.mb.get_difference())
+        self.assertEqual(self.mb.check_deadlines(), 1090.0)
+
+        # seq gap raises GapError but stays deferred without busy-looping
+        with self.assertRaises(GapError):
+            self.mb.process_updates(
+                tl.Updates(
+                    updates=[],
+                    users=[],
+                    chats=[],
+                    date=_EPOCH_DT,
+                    seq=20,
+                ),
+                self.hashes,
+                [],
+            )
+        self.assertNotIn(ENTRY_ACCOUNT, self.mb.getting_diff_for)
+        self.assertIsNone(self.mb.get_difference())
+        self.assertEqual(self.mb.check_deadlines(), 1090.0)
+
+        # At backoff expiry, check_deadlines() promotes ENTRY_ACCOUNT
+        self.fake_loop.now = 1090.0
+        deadline = self.mb.check_deadlines()
+        self.assertLessEqual(deadline, 1090.0)
+        self.assertIn(ENTRY_ACCOUNT, self.mb.getting_diff_for)
+        self.assertIsInstance(
+            self.mb.get_difference(), fn.updates.GetDifferenceRequest
+        )
+
+        # Successful apply_difference clears backoff so subsequent UpdatesTooLong triggers immediately
+        self.mb.apply_difference(
+            tl.updates.DifferenceEmpty(date=_EPOCH_DT, seq=20), self.hashes
+        )
+        self.assertNotIn(ENTRY_ACCOUNT, self.mb._diff_retry_counts)
+        self.assertNotIn(ENTRY_ACCOUNT, self.mb._diff_backoff_until)
+        with self.assertRaises(GapError):
+            self.mb.process_updates(tl.UpdatesTooLong(), self.hashes, [])
+        self.assertIn(ENTRY_ACCOUNT, self.mb.getting_diff_for)
+
+    def test_secret_and_account_share_backoff_window(self):
+        self.fake_loop.now = 1000.0
+        self.mb.set_state(
+            tl.updates.State(pts=10, qts=5, date=_EPOCH_DT, seq=1, unread_count=0),
+            reset=False,
+        )
+        # Put a pre-existing gap on ENTRY_SECRET before account diff fails
+        self.mb.possible_gaps[ENTRY_SECRET] = PossibleGap(deadline=1000.5, updates=[])
+
+        self.mb.try_begin_get_diff(ENTRY_ACCOUNT, "acct")
+        self.mb.end_difference(retry_after=60.0)
+        self.assertEqual(self.mb.map[ENTRY_ACCOUNT].deadline, 1060.0)
+        self.assertEqual(self.mb.map[ENTRY_SECRET].deadline, 1060.0)
+        self.assertNotIn(ENTRY_SECRET, self.mb.possible_gaps)
+
+        # ENTRY_SECRET must NOT bypass ENTRY_ACCOUNT's active backoff
+        self.fake_loop.now = 1010.0
+        self.mb.try_begin_get_diff(ENTRY_SECRET, "secret-trigger")
+        self.assertNotIn(ENTRY_SECRET, self.mb.getting_diff_for)
+        self.assertIsNone(self.mb.get_difference())
+
+        # Gapped secret update during account backoff must not create a PossibleGap
+        out = []
+        self.mb.process_updates(
+            tl.Updates(
+                updates=[
+                    tl.UpdateNewEncryptedMessage(
+                        message=tl.EncryptedMessageService(
+                            random_id=9, chat_id=1, date=_EPOCH_DT, bytes=b"x"
+                        ),
+                        qts=9,
+                    )
+                ],
+                users=[],
+                chats=[],
+                date=_EPOCH_DT,
+                seq=NO_SEQ,
+            ),
+            self.hashes,
+            out,
+        )
+        self.assertEqual(out, [])
+        self.assertNotIn(ENTRY_SECRET, self.mb.possible_gaps)
+        self.assertEqual(self.mb.check_deadlines(), 1060.0)
+
+        # Vice versa: ENTRY_SECRET backoff also blocks ENTRY_ACCOUNT
+        self.fake_loop.now = 1060.0
+        self.mb.try_begin_get_diff(ENTRY_SECRET, "secret-retry")
+        self.assertIn(ENTRY_SECRET, self.mb.getting_diff_for)
+        self.mb.end_difference(retry_after=45.0)
+        self.assertEqual(self.mb._diff_backoff_until[ENTRY_ACCOUNT], 1105.0)
+        self.assertEqual(self.mb.map[ENTRY_ACCOUNT].deadline, 1105.0)
+        self.assertEqual(self.mb.map[ENTRY_SECRET].deadline, 1105.0)
+
+        self.fake_loop.now = 1070.0
+        self.mb.try_begin_get_diff(ENTRY_ACCOUNT, "acct-trigger")
+        self.assertNotIn(ENTRY_ACCOUNT, self.mb.getting_diff_for)
+        self.assertIsNone(self.mb.get_difference())
+
+        # Even if ENTRY_SECRET's map deadline somehow fell behind backoff_until,
+        # check_deadlines() bumps it instead of promoting or busy-looping.
+        self.mb.reset_deadlines({ENTRY_SECRET}, 1070.0)
+        deadline = self.mb.check_deadlines()
+        self.assertNotIn(ENTRY_SECRET, self.mb.getting_diff_for)
+        self.assertEqual(self.mb.map[ENTRY_SECRET].deadline, 1105.0)
+        self.assertEqual(deadline, 1105.0)
+
+    def test_gapped_pts_update_during_backoff_dropped_without_possible_gap_or_seq_blocking(self):
+        channel_id = 900
+        self.fake_loop.now = 1000.0
+        self.mb.set_state(
+            tl.updates.State(pts=10, qts=0, date=_EPOCH_DT, seq=1, unread_count=0),
+            reset=False,
+        )
+        self.mb.try_set_channel_state(channel_id, 20)
+        self.hashes.put(Entity(EntityType.CHANNEL, channel_id, 99999))
+        req = fn.updates.GetChannelDifferenceRequest(
+            channel=tl.InputChannel(channel_id, 99999),
+            filter=tl.ChannelMessagesFilterEmpty(),
+            pts=20,
+            limit=100,
+        )
+        self.mb.try_begin_get_diff(channel_id, "tmp")
+        self.mb.end_channel_difference(
+            req,
+            PrematureEndReason.TEMPORARY_SERVER_ISSUES,
+            self.hashes,
+            retry_after=60.0,
+        )
+
+        # Deliver packet with a gapped update for backed-off channel AND a valid account update
+        self.fake_loop.now = 1005.0
+        gapped_chan_upd = tl.UpdateEditChannelMessage(
+            message=_make_message(10, tl.PeerChannel(channel_id), "gapped"),
+            pts=25,
+            pts_count=1,
+        )
+        valid_acct_upd = tl.UpdateEditMessage(
+            message=_make_message(11, tl.PeerUser(1), "ok"),
+            pts=11,
+            pts_count=1,
+        )
+        out = []
+        self.mb.process_updates(
+            tl.Updates(
+                updates=[gapped_chan_upd, valid_acct_upd],
+                users=[],
+                chats=[],
+                date=_EPOCH_DT,
+                seq=2,
+            ),
+            self.hashes,
+            out,
+        )
+        self.assertEqual(out, [valid_acct_upd])
+        self.assertNotIn(channel_id, self.mb.possible_gaps)
+        self.assertNotIn(channel_id, self.mb.getting_diff_for)
+        self.assertEqual(self.mb.map[ENTRY_ACCOUNT].pts, 11)
+        self.assertEqual(self.mb.seq, 2)
+        # Must wait for backoff deadline (1060.0), not wake in 0.5s
+        self.assertEqual(self.mb.check_deadlines(), 1060.0)
+
+        # After backoff expires and diff succeeds, PossibleGap resumes normal operation
+        self.fake_loop.now = 1060.0
+        self.mb.check_deadlines()
+        self.assertIn(channel_id, self.mb.getting_diff_for)
+        self.mb.apply_channel_difference(
+            req,
+            tl.updates.ChannelDifferenceEmpty(pts=25, final=True, timeout=300),
+            self.hashes,
+        )
+        gapped_after = tl.UpdateEditChannelMessage(
+            message=_make_message(12, tl.PeerChannel(channel_id), "gap-after"),
+            pts=30,
+            pts_count=1,
+        )
+        out2 = []
+        self.mb.process_updates(
+            tl.Updates(
+                updates=[gapped_after],
+                users=[],
+                chats=[],
+                date=_EPOCH_DT,
+                seq=NO_SEQ,
+            ),
+            self.hashes,
+            out2,
+        )
+        self.assertEqual(out2, [])
+        self.assertIn(channel_id, self.mb.possible_gaps)
+        self.assertEqual(
+            self.mb.possible_gaps[channel_id].deadline,
+            1060.0 + POSSIBLE_GAP_TIMEOUT,
+        )
+
+    def test_preexisting_possible_gap_expires_during_backoff_without_promoting_or_busyloop(self):
+        channel_id = 901
+        self.fake_loop.now = 1000.0
+        self.mb.try_set_channel_state(channel_id, 20)
+        req = fn.updates.GetChannelDifferenceRequest(
+            channel=tl.InputChannel(channel_id, 111),
+            filter=tl.ChannelMessagesFilterEmpty(),
+            pts=20,
+            limit=100,
+        )
+        self.mb.try_begin_get_diff(channel_id, "tmp")
+        self.mb.end_channel_difference(
+            req,
+            PrematureEndReason.TEMPORARY_SERVER_ISSUES,
+            self.hashes,
+            retry_after=60.0,
+        )
+
+        # Inject a pre-existing PossibleGap expiring well before backoff_until (1060.0)
+        self.mb.possible_gaps[channel_id] = PossibleGap(deadline=1000.5, updates=[])
+
+        # Expiring at 1000.5 must discard the stale gap without promoting or busy-looping
+        self.fake_loop.now = 1000.5
+        deadline = self.mb.check_deadlines()
+        self.assertNotIn(channel_id, self.mb.possible_gaps)
+        self.assertNotIn(channel_id, self.mb.getting_diff_for)
+        self.assertEqual(deadline, 1060.0)
+
+        # try_begin_get_diff during backoff also cleans up any stale PossibleGap
+        self.mb.possible_gaps[channel_id] = PossibleGap(deadline=1005.0, updates=[])
+        self.mb.try_begin_get_diff(channel_id, "retry-during-backoff")
+        self.assertNotIn(channel_id, self.mb.possible_gaps)
+        self.assertNotIn(channel_id, self.mb.getting_diff_for)
 
     # --- Fix 6: Missing access_hash fallback ---
 
@@ -827,6 +1194,48 @@ class UpdateLoopAndReconnectTests(unittest.IsolatedAsyncioTestCase):
         chan_dl = client._message_box.map[4242].deadline
         self.assertGreaterEqual(chan_dl, now_before + 83.0 - 0.1)
         self.assertLessEqual(chan_dl, now_after + 83.0 + 0.5)
+
+    async def test_update_loop_catch_up_during_account_backoff_does_not_bypass_flood_wait(self):
+        client = _DummyClient()
+        client._message_box.set_state(
+            tl.updates.State(pts=10, qts=0, date=_EPOCH_DT, seq=1, unread_count=0),
+            reset=False,
+        )
+        client._message_box.try_begin_get_diff(ENTRY_ACCOUNT, "test")
+
+        rpc_calls = []
+
+        async def fake_rpc(req):
+            rpc_calls.append(req)
+            if len(rpc_calls) == 1:
+                # Simulate a reconnect/catch_up pushing UpdatesTooLong right after FloodWait
+                client._updates_queue.put_nowait(tl.UpdatesTooLong())
+                raise errors.FloodWaitError(req, capture=60)
+            raise AssertionError("Should not retry GetDifferenceRequest during active FloodWait")
+
+        client.rpc_handler = fake_rpc
+
+        real_wait_for = asyncio.wait_for
+        observed_queue_timeouts = []
+
+        async def spy_wait_for(coro, timeout):
+            # After the FloodWait RPC and after UpdatesTooLong is dequeued & processed,
+            # record the queue sleep timeout and stop the loop instead of waiting 60s.
+            if rpc_calls and client._updates_queue.empty():
+                observed_queue_timeouts.append(timeout)
+                coro.close()
+                client._connected = False
+                raise asyncio.TimeoutError()
+            return await real_wait_for(coro, timeout)
+
+        with mock.patch("herokutl.client.updates.asyncio.wait_for", side_effect=spy_wait_for):
+            await client._update_loop()
+
+        self.assertEqual(len(rpc_calls), 1)
+        self.assertIsInstance(rpc_calls[0], fn.updates.GetDifferenceRequest)
+        self.assertEqual(len(observed_queue_timeouts), 1)
+        self.assertGreaterEqual(observed_queue_timeouts[0], 55.0)
+        self.assertNotIn(ENTRY_ACCOUNT, client._message_box.getting_diff_for)
 
     async def test_resolve_channel_hash_helper_uses_session(self):
         client = _DummyClient()
