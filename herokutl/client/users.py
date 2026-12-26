@@ -69,6 +69,86 @@ def _sanitize_get_self_user_result(request, result):
     return result
 
 
+_FLOOD_WAIT_PEER_ATTRS = ("peer", "channel", "to_peer", "chat_id", "from_peer")
+_FLOOD_WAIT_PRUNE_THRESHOLD = 64
+_FLOOD_WAIT_MAX_ENTRIES = 512
+
+_CHANNEL_PEER_TYPES = (
+    types.InputPeerChannel,
+    types.InputPeerChannelFromMessage,
+    types.InputChannel,
+    types.InputChannelFromMessage,
+    types.PeerChannel,
+)
+_CHAT_PEER_TYPES = (
+    types.InputPeerChat,
+    types.PeerChat,
+)
+_USER_PEER_TYPES = (
+    types.InputPeerUser,
+    types.InputPeerUserFromMessage,
+    types.InputUser,
+    types.InputUserFromMessage,
+    types.PeerUser,
+)
+_SELF_PEER_TYPES = (
+    types.InputPeerSelf,
+    types.InputUserSelf,
+)
+
+
+def _flood_wait_peer_id(obj):
+    if obj is None:
+        return None
+    if isinstance(obj, _CHANNEL_PEER_TYPES):
+        return ("channel", obj.channel_id)
+    if isinstance(obj, _CHAT_PEER_TYPES):
+        return ("chat", obj.chat_id)
+    if isinstance(obj, _USER_PEER_TYPES):
+        return ("user", obj.user_id)
+    if isinstance(obj, _SELF_PEER_TYPES):
+        return ("self",)
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return ("chat_id", obj)
+    return None
+
+
+def _flood_wait_key(request):
+    for _ in range(8):
+        inner = getattr(request, "query", None)
+        if not isinstance(inner, TLRequest):
+            break
+        request = inner
+
+    constructor_id = request.CONSTRUCTOR_ID
+    for attr in _FLOOD_WAIT_PEER_ATTRS:
+        target = getattr(request, attr, None)
+        if target is None:
+            continue
+        peer_id = _flood_wait_peer_id(target)
+        if peer_id is not None:
+            return (constructor_id, peer_id)
+    return constructor_id
+
+
+def _record_flood_wait(flood_waited_requests, request, seconds, now=None):
+    key = _flood_wait_key(request)
+    if seconds <= 0:
+        flood_waited_requests.pop(key, None)
+        return
+    if now is None:
+        now = time.time()
+    if len(flood_waited_requests) >= _FLOOD_WAIT_PRUNE_THRESHOLD:
+        expired = [k for k, due in flood_waited_requests.items() if due <= now]
+        for k in expired:
+            flood_waited_requests.pop(k, None)
+    flood_waited_requests.pop(key, None)
+    flood_waited_requests[key] = now + seconds
+    while len(flood_waited_requests) > _FLOOD_WAIT_MAX_ENTRIES:
+        oldest_key = next(iter(flood_waited_requests))
+        flood_waited_requests.pop(oldest_key, None)
+
+
 class UserMethods:
     async def __call__(
         self: "TelegramClient", request, ordered=False, flood_sleep_threshold=None
@@ -108,15 +188,17 @@ class UserMethods:
             await r.resolve(self, utils)
 
             # Avoid making the request if it's already in a flood wait
-            if r.CONSTRUCTOR_ID in self._flood_waited_requests:
-                due = self._flood_waited_requests[r.CONSTRUCTOR_ID]
+            flood_key = _flood_wait_key(r)
+            due = self._flood_waited_requests.get(flood_key)
+            if due is not None:
                 diff = round(due - time.time())
                 if diff <= 3:  # Flood waits below 3 seconds are "ignored"
-                    self._flood_waited_requests.pop(r.CONSTRUCTOR_ID, None)
+                    self._flood_waited_requests.pop(flood_key, None)
                 elif diff <= flood_sleep_threshold:
                     self._log[__name__].info(*_fmt_flood(diff, r, early=True))
                     await asyncio.sleep(diff)
-                    self._flood_waited_requests.pop(r.CONSTRUCTOR_ID, None)
+                    if self._flood_waited_requests.get(flood_key) == due:
+                        self._flood_waited_requests.pop(flood_key, None)
                 else:
                     raise errors.FloodWaitError(request=r, capture=diff)
 
@@ -188,8 +270,8 @@ class UserMethods:
 
                 # SLOW_MODE_WAIT is chat-specific, not request-specific
                 if not isinstance(e, errors.SlowModeWaitError):
-                    self._flood_waited_requests[request.CONSTRUCTOR_ID] = (
-                        time.time() + e.seconds
+                    _record_flood_wait(
+                        self._flood_waited_requests, request, e.seconds
                     )
 
                 # In test servers, FLOOD_WAIT_0 has been observed, and sleeping for
@@ -197,7 +279,7 @@ class UserMethods:
                 if e.seconds == 0:
                     e.seconds = 1
 
-                if e.seconds <= self.flood_sleep_threshold:
+                if e.seconds <= flood_sleep_threshold:
                     self._log[__name__].info(*_fmt_flood(e.seconds, request))
                     await asyncio.sleep(e.seconds)
                 else:
