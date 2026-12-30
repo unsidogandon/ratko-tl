@@ -836,6 +836,9 @@ class UpdateMethods:
     # endregion
 
 
+_NOT_BUILT = object()
+
+
 class EventBuilderDict:
     """
     Helper "dictionary" to return events from types and cache them.
@@ -847,18 +850,18 @@ class EventBuilderDict:
         self.others = others
 
     def __getitem__(self, builder):
-        try:
-            return self.__dict__[builder]
-        except KeyError:
-            event = self.__dict__[builder] = builder.build(
-                self.update, self.others, self.client._self_id
-            )
-
-            if isinstance(event, EventCommon):
-                event.original_update = self.update
-                event._entities = self.update._entities
-                event._set_client(self.client)
-            elif event:
-                event._client = self.client
-
+        event = self.__dict__.get(builder, _NOT_BUILT)
+        if event is not _NOT_BUILT:
             return event
+
+        event = builder.build(self.update, self.others, self.client._self_id)
+        if isinstance(event, EventCommon):
+            event.original_update = self.update
+            event._entities = self.update._entities
+            event._set_client(self.client)
+        elif event:
+            event._client = self.client
+
+        # Cache negative matches too, but never expose a partially bound event.
+        self.__dict__[builder] = event
+        return event

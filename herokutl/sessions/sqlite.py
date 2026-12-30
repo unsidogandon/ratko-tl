@@ -365,7 +365,21 @@ class SQLiteSession(MemorySession):
         try:
             now_tup = (int(time.time()),)
             rows = [row + now_tup for row in rows]
-            c.executemany("insert or replace into entities values (?,?,?,?,?,?)", rows)
+            # Telegram often repeats the same peers in a batch. Keep the original
+            # second-resolution freshness used to resolve username changes.
+            if sqlite3.sqlite_version_info >= (3, 24, 0):
+                c.executemany(
+                    """insert into entities values (?,?,?,?,?,?)
+                       on conflict(id) do update set
+                           hash=excluded.hash, username=excluded.username,
+                           phone=excluded.phone, name=excluded.name, date=excluded.date
+                       where (hash, username, phone, name, date) is not
+                             (excluded.hash, excluded.username, excluded.phone,
+                              excluded.name, excluded.date)""",
+                    rows,
+                )
+            else:
+                c.executemany("insert or replace into entities values (?,?,?,?,?,?)", rows)
         finally:
             c.close()
 

@@ -307,6 +307,14 @@ class UploadMethods:
         nosound_video: bool = None,
         send_as: typing.Optional["hints.EntityLike"] = None,
         message_effect_id: typing.Optional[int] = None,
+        noforwards: bool = False,
+        update_stickersets_order: bool = False,
+        invert_media: bool = False,
+        quick_reply_shortcut: typing.Optional["types.TypeInputQuickReplyShortcut"] = None,
+        schedule_repeat_period: typing.Optional[int] = None,
+        suggested_post: typing.Optional["types.TypeSuggestedPost"] = None,
+        allow_paid_floodskip: bool = False,
+        allow_paid_stars: typing.Optional[int] = None,
         **kwargs
     ) -> typing.Union[typing.List[typing.Any], typing.Any]:
         """
@@ -456,6 +464,31 @@ class UploadMethods:
             background (`bool`, optional):
                 Whether the message should be send in background.
 
+            noforwards (`bool`, optional):
+                Protect the media or album from forwarding.
+
+            invert_media (`bool`, optional):
+                Show the caption above the media where Telegram supports it.
+
+            update_stickersets_order (`bool`, optional):
+                Update the sticker set order when sending a sticker.
+
+            quick_reply_shortcut (:tl:`InputQuickReplyShortcut`, optional):
+                Quick reply shortcut to associate with the message.
+
+            allow_paid_floodskip (`bool`, optional):
+                Allow paid broadcasts by bots. Disabled by default.
+
+            allow_paid_stars (`int`, optional):
+                Stars authorized for a paid message. Applies to each request
+                when a sequence is split into albums of up to ten items.
+
+            schedule_repeat_period (`int`, optional):
+                Repeat period for a scheduled single file. Unsupported for albums.
+
+            suggested_post (:tl:`SuggestedPost`, optional):
+                Send a single file as a suggested post. Unsupported for albums.
+
             supports_streaming (`bool`, optional):
                 Whether the sent video supports streaming or not. Note that
                 Telegram only recognizes as streamable some formats like MP4,
@@ -588,12 +621,14 @@ class UploadMethods:
         entity = await self.get_input_entity(entity)
         if comment_to is not None:
             entity, reply_to = await self._get_comment_data(entity, comment_to)
-        else:
+        elif not isinstance(reply_to, types.TypeInputReplyTo):
             reply_to = utils.get_message_id(reply_to)
 
         # First check if the user passed an iterable, in which case
         # we may want to send grouped.
         if utils.is_list_like(file):
+            if schedule_repeat_period is not None or suggested_post is not None:
+                raise ValueError("Albums do not support repeat schedules or suggested posts")
             sent_count = 0
             used_callback = (
                 None
@@ -646,6 +681,12 @@ class UploadMethods:
                     ttl=ttl,
                     send_as=send_as,
                     message_effect_id=message_effect_id,
+                    noforwards=noforwards,
+                    update_stickersets_order=update_stickersets_order,
+                    invert_media=invert_media,
+                    quick_reply_shortcut=quick_reply_shortcut,
+                    allow_paid_floodskip=allow_paid_floodskip,
+                    allow_paid_stars=allow_paid_stars,
                 )
                 file = file[10:]
                 captions = captions[10:]
@@ -681,10 +722,19 @@ class UploadMethods:
             raise TypeError("Cannot use {!r} as file".format(file))
 
         markup = self.build_reply_markup(buttons)
-        reply_to = None if reply_to is None else types.InputReplyToMessage(reply_to)
+        if reply_to is not None and not isinstance(reply_to, types.TypeInputReplyTo):
+            reply_to = types.InputReplyToMessage(reply_to)
         request = functions.messages.SendMediaRequest(
             entity,
             media,
+            noforwards=noforwards,
+            update_stickersets_order=update_stickersets_order,
+            invert_media=invert_media,
+            quick_reply_shortcut=quick_reply_shortcut,
+            schedule_repeat_period=schedule_repeat_period,
+            suggested_post=suggested_post,
+            allow_paid_floodskip=allow_paid_floodskip,
+            allow_paid_stars=allow_paid_stars,
             reply_to=reply_to,
             message=caption,
             entities=msg_entities,
@@ -717,6 +767,12 @@ class UploadMethods:
         spoiler=False,
         send_as: typing.Optional["hints.EntityLike"] = None,
         message_effect_id: typing.Optional[int] = None,
+        noforwards=False,
+        update_stickersets_order=False,
+        invert_media=False,
+        quick_reply_shortcut=None,
+        allow_paid_floodskip=False,
+        allow_paid_stars=None,
     ):
         """Specialized version of .send_file for albums"""
         # ── session-file guard for every file in the album ─────────────────
@@ -753,7 +809,8 @@ class UploadMethods:
             for c in reversed(caption):  # Pop from the end (so reverse)
                 captions.append(await self._parse_message_text(c or "", parse_mode))
 
-        reply_to = utils.get_message_id(reply_to)
+        if reply_to is not None and not isinstance(reply_to, types.TypeInputReplyTo):
+            reply_to = types.InputReplyToMessage(utils.get_message_id(reply_to))
 
         used_callback = (
             None
@@ -816,8 +873,14 @@ class UploadMethods:
         # Now we can construct the multi-media request
         request = functions.messages.SendMultiMediaRequest(
             entity,
-            reply_to=None if reply_to is None else types.InputReplyToMessage(reply_to),
+            reply_to=reply_to,
             multi_media=media,
+            noforwards=noforwards,
+            update_stickersets_order=update_stickersets_order,
+            invert_media=invert_media,
+            quick_reply_shortcut=quick_reply_shortcut,
+            allow_paid_floodskip=allow_paid_floodskip,
+            allow_paid_stars=allow_paid_stars,
             silent=silent,
             schedule_date=schedule,
             clear_draft=clear_draft,

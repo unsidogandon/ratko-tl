@@ -327,7 +327,11 @@ class Message(ChatGetter, SenderGetter, TLObject):
 
         # Make messages sent to ourselves outgoing unless they're forwarded.
         # This makes it consistent with official client's appearance.
-        if self.peer_id == types.PeerUser(client._self_id) and not self.fwd_from:
+        if (
+            isinstance(self.peer_id, types.PeerUser)
+            and self.peer_id.user_id == client._self_id
+            and not self.fwd_from
+        ):
             self.out = True
 
         cache = client._mb_entity_cache
