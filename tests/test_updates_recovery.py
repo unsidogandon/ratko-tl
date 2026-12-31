@@ -1136,7 +1136,8 @@ class _DummyClient(UpdateMethods):
         self.catch_up_calls += 1
         await super().catch_up()
 
-    async def __call__(self, request):
+    async def __call__(self, request, flood_sleep_threshold=None):
+        self.last_flood_sleep_threshold = flood_sleep_threshold
         return await self.rpc_handler(request)
 
 

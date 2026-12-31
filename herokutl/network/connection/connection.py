@@ -50,6 +50,9 @@ class Connection(abc.ABC):
         self._obfuscation = None  # TcpObfuscated and MTProxy
         self._send_queue = asyncio.Queue(1)
         self._recv_queue = asyncio.Queue(1)
+        self._disconnect_event = asyncio.Event()
+        self._disconnect_done = None
+        self._disconnect_participants = ()
 
     @staticmethod
     def _wrap_socket_ssl(sock):
@@ -260,7 +263,13 @@ class Connection(abc.ABC):
         """
         Establishes a connection with the server.
         """
+        while self._disconnect_done is not None and not self._disconnect_done.is_set():
+            await self._disconnect_done.wait()
+
         await self._connect(timeout=timeout, ssl=ssl)
+        self._send_queue = asyncio.Queue(1)
+        self._recv_queue = asyncio.Queue(1)
+        self._disconnect_event = asyncio.Event()
         self._connected = True
 
         loop = helpers.get_running_loop()
@@ -272,33 +281,80 @@ class Connection(abc.ABC):
         Disconnects from the server, and clears
         pending outgoing and incoming messages.
         """
+        await self._disconnect()
+
+    async def _disconnect(self, *, expected_event=None):
+        if expected_event is not None and self._disconnect_event is not expected_event:
+            return
+
+        current = asyncio.current_task()
         if not self._connected:
+            done = self._disconnect_done
+            if (
+                done is not None
+                and not done.is_set()
+                and current not in self._disconnect_participants
+            ):
+                await done.wait()
             return
 
         self._connected = False
+        self._disconnect_event.set()
 
-        await helpers._cancel(
-            self._log, send_task=self._send_task, recv_task=self._recv_task
-        )
+        # Drain any queued outgoing packet so blocked `send()` callers wake
+        # promptly and observe the disconnect instead of deadlocking forever.
+        send_queue = self._send_queue
+        while True:
+            try:
+                send_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
 
-        if self._writer:
-            self._writer.close()
-            if sys.version_info >= (3, 7):
-                try:
-                    await asyncio.wait_for(self._writer.wait_closed(), timeout=10)
-                except asyncio.TimeoutError:
-                    # See issue #3917. For some users, this line was hanging indefinitely.
-                    # The hard timeout is not ideal (connection won't be properly closed),
-                    # but the code will at least be able to procceed.
-                    self._log.warning(
-                        "Graceful disconnection timed out, forcibly ignoring cleanup"
-                    )
-                except Exception as e:
-                    # Disconnecting should never raise. Seen:
-                    # * OSError: No route to host and
-                    # * OSError: [Errno 32] Broken pipe
-                    # * ConnectionResetError
-                    self._log.info("%s during disconnect: %s", type(e), e)
+        send_task = self._send_task
+        recv_task = self._recv_task
+        writer = self._writer
+        self._send_task = None
+        self._recv_task = None
+        self._writer = None
+        self._reader = None
+
+        done = asyncio.Event()
+        self._disconnect_done = done
+        self._disconnect_participants = {
+            t for t in (current, send_task, recv_task) if t is not None
+        }
+        try:
+            tasks_to_cancel = {}
+            if send_task and send_task is not current:
+                tasks_to_cancel["send_task"] = send_task
+            if recv_task and recv_task is not current:
+                tasks_to_cancel["recv_task"] = recv_task
+            if tasks_to_cancel:
+                await helpers._cancel(self._log, **tasks_to_cancel)
+
+            if writer:
+                writer.close()
+                if sys.version_info >= (3, 7):
+                    try:
+                        await asyncio.wait_for(writer.wait_closed(), timeout=10)
+                    except asyncio.TimeoutError:
+                        # See issue #3917. For some users, this line was hanging indefinitely.
+                        # The hard timeout is not ideal (connection won't be properly closed),
+                        # but the code will at least be able to procceed.
+                        self._log.warning(
+                            "Graceful disconnection timed out, forcibly ignoring cleanup"
+                        )
+                    except Exception as e:
+                        # Disconnecting should never raise. Seen:
+                        # * OSError: No route to host and
+                        # * OSError: [Errno 32] Broken pipe
+                        # * ConnectionResetError
+                        self._log.info("%s during disconnect: %s", type(e), e)
+        finally:
+            done.set()
+            if self._disconnect_done is done:
+                self._disconnect_done = None
+                self._disconnect_participants = ()
 
     def send(self, data):
         """
@@ -306,10 +362,46 @@ class Connection(abc.ABC):
 
         This method returns a coroutine.
         """
-        if not self._connected:
+        if not self._connected or self._disconnect_event.is_set():
             raise ConnectionError("Not connected")
 
-        return self._send_queue.put(data)
+        return self._send_data(data, self._send_queue, self._disconnect_event)
+
+    async def _send_data(self, data, send_queue, disconnect_event):
+        if not self._connected or disconnect_event.is_set():
+            raise ConnectionError("Not connected")
+
+        try:
+            send_queue.put_nowait(data)
+            return
+        except asyncio.QueueFull:
+            pass
+
+        loop = helpers.get_running_loop()
+        put_task = loop.create_task(send_queue.put(data))
+        disc_task = loop.create_task(disconnect_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (put_task, disc_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except BaseException:
+            put_task.cancel()
+            disc_task.cancel()
+            await asyncio.gather(put_task, disc_task, return_exceptions=True)
+            raise
+
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        if disc_task in done or not self._connected or disconnect_event.is_set():
+            if put_task in done and not put_task.cancelled():
+                put_task.exception()
+            raise ConnectionError("Not connected")
+
+        await put_task
 
     async def recv(self):
         """
@@ -317,23 +409,64 @@ class Connection(abc.ABC):
 
         This method returns a coroutine.
         """
-        while self._connected:
-            result, err = await self._recv_queue.get()
+        recv_queue = self._recv_queue
+        disconnect_event = self._disconnect_event
+        loop = helpers.get_running_loop()
+
+        while True:
+            try:
+                result, err = recv_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                if not self._connected or disconnect_event.is_set():
+                    raise ConnectionError("Not connected")
+
+                get_task = loop.create_task(recv_queue.get())
+                disc_task = loop.create_task(disconnect_event.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        (get_task, disc_task),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except BaseException:
+                    get_task.cancel()
+                    disc_task.cancel()
+                    await asyncio.gather(get_task, disc_task, return_exceptions=True)
+                    raise
+
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+                if get_task in done and not get_task.cancelled():
+                    result, err = get_task.result()
+                else:
+                    try:
+                        result, err = recv_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        raise ConnectionError("Not connected")
+
             if err:
                 raise err
             if result:
                 return result
 
-        raise ConnectionError("Not connected")
-
     async def _send_loop(self):
         """
         This loop is constantly popping items off the queue to send them.
         """
+        send_queue = self._send_queue
+        disconnect_event = self._disconnect_event
         try:
-            while self._connected:
-                self._send(await self._send_queue.get())
-                await self._writer.drain()
+            while self._connected and not disconnect_event.is_set():
+                data = await send_queue.get()
+                if not self._connected or disconnect_event.is_set():
+                    break
+                writer = self._writer
+                if writer is None:
+                    break
+                self._send(data)
+                await writer.drain()
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -342,36 +475,38 @@ class Connection(abc.ABC):
             else:
                 self._log.exception("Unexpected exception in the send loop")
 
-            await self.disconnect()
+            await self._disconnect(expected_event=disconnect_event)
 
     async def _recv_loop(self):
         """
         This loop is constantly putting items on the queue as they're read.
         """
+        recv_queue = self._recv_queue
+        disconnect_event = self._disconnect_event
         try:
-            while self._connected:
+            while self._connected and not disconnect_event.is_set():
                 try:
                     data = await self._recv()
                 except asyncio.CancelledError:
                     break
                 except (IOError, asyncio.IncompleteReadError) as e:
                     self._log.warning("Server closed the connection: %s", e)
-                    await self._recv_queue.put((None, e))
-                    await self.disconnect()
+                    await recv_queue.put((None, e.with_traceback(None)))
+                    break
                 except InvalidChecksumError as e:
                     self._log.warning("Server response had invalid checksum: %s", e)
-                    await self._recv_queue.put((None, e))
+                    await recv_queue.put((None, e.with_traceback(None)))
                 except InvalidBufferError as e:
                     self._log.warning("Server response had invalid buffer: %s", e)
-                    await self._recv_queue.put((None, e))
+                    await recv_queue.put((None, e.with_traceback(None)))
                 except Exception as e:
                     self._log.exception("Unexpected exception in the receive loop")
-                    await self._recv_queue.put((None, e))
-                    await self.disconnect()
+                    await recv_queue.put((None, e.with_traceback(None)))
+                    break
                 else:
-                    await self._recv_queue.put((data, None))
+                    await recv_queue.put((data, None))
         finally:
-            await self.disconnect()
+            await self._disconnect(expected_event=disconnect_event)
 
     def _init_conn(self):
         """

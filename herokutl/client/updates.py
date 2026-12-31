@@ -346,7 +346,8 @@ class UpdateMethods:
                     self._log[__name__].debug("Getting difference for account updates")
                     try:
                         diff = await asyncio.wait_for(
-                            self(get_diff), self._get_difference_timeout()
+                            self(get_diff, flood_sleep_threshold=0),
+                            self._get_difference_timeout(),
                         )
                     except (
                         errors.ServerError,
@@ -443,7 +444,8 @@ class UpdateMethods:
                     )
                     try:
                         diff = await asyncio.wait_for(
-                            self(get_diff), self._get_difference_timeout()
+                            self(get_diff, flood_sleep_threshold=0),
+                            self._get_difference_timeout(),
                         )
                     except (errors.UnauthorizedError, errors.AuthKeyError) as e:
                         # Not logged in or broken authorization key, can't get difference
@@ -647,10 +649,16 @@ class UpdateMethods:
             # Check if we have any exported senders to clean-up periodically
             await self._clean_exported_senders()
 
+            if not self.is_connected():
+                return
+
             # Don't bother sending pings until the low-level connection is
             # ready, otherwise a lot of pings will be batched to be sent upon
-            # reconnect, when we really don't care about that.
+            # reconnect, when we really don't care about that. If the transport
+            # dropped without an active reconnect task, kick off recovery now.
             if not self._sender._transport_connected():
+                if not self._sender._reconnecting:
+                    self._sender._start_reconnect(None)
                 continue
 
             # We also don't really care about their result.
@@ -685,8 +693,8 @@ class UpdateMethods:
                 pass  # might not have connection
 
         built = EventBuilderDict(self, update, others)
-        for conv_set in self._conversations.values():
-            for conv in conv_set:
+        for conv_set in list(self._conversations.values()):
+            for conv in tuple(conv_set):
                 ev = built[events.NewMessage]
                 if ev:
                     conv._on_new_message(ev)
@@ -702,21 +710,21 @@ class UpdateMethods:
                 if conv._custom:
                     await conv._check_custom(built)
 
-        for builder, callback in self._event_builders:
+        for builder, callback in tuple(self._event_builders):
             event = built[type(builder)]
             if not event:
                 continue
 
-            if not builder.resolved:
-                await builder.resolve(self)
-
-            filter = builder.filter(event)
-            if inspect.isawaitable(filter):
-                filter = await filter
-            if not filter:
-                continue
-
             try:
+                if not builder.resolved:
+                    await builder.resolve(self)
+
+                filter = builder.filter(event)
+                if inspect.isawaitable(filter):
+                    filter = await filter
+                if not filter:
+                    continue
+
                 await callback(event)
             except errors.AlreadyInConversationError:
                 name = getattr(callback, "__name__", repr(callback))
@@ -745,22 +753,22 @@ class UpdateMethods:
         # We're duplicating a most logic from `_dispatch_update`, but all in
         # the name of speed; we don't want to make it worse for all updates
         # just because albums may need it.
-        for builder, callback in self._event_builders:
+        for builder, callback in tuple(self._event_builders):
             if isinstance(builder, events.Raw):
                 continue
             if not isinstance(event, builder.Event):
                 continue
 
-            if not builder.resolved:
-                await builder.resolve(self)
-
-            filter = builder.filter(event)
-            if inspect.isawaitable(filter):
-                filter = await filter
-            if not filter:
-                continue
-
             try:
+                if not builder.resolved:
+                    await builder.resolve(self)
+
+                filter = builder.filter(event)
+                if inspect.isawaitable(filter):
+                    filter = await filter
+                if not filter:
+                    continue
+
                 await callback(event)
             except errors.AlreadyInConversationError:
                 name = getattr(callback, "__name__", repr(callback))

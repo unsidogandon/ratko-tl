@@ -322,6 +322,8 @@ class MessageBox:
             session_state.date, tz=datetime.timezone.utc
         )
         self.seq = session_state.seq
+        self.possible_gaps.clear()
+        self.getting_diff_for.clear()
         self._diff_retry_counts.clear()
         self._diff_backoff_until.clear()
         self._recompute_next_deadline()

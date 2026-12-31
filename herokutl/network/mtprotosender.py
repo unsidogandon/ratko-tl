@@ -165,6 +165,8 @@ class MTProtoSender:
                 self._log.info("User is already connected!")
                 return False
 
+            self._reconnecting = False
+            self._ping = None
             self._connection = connection
             await self._connect()
             self._disconnect_started_at = None
@@ -187,11 +189,16 @@ class MTProtoSender:
         Cleanly disconnects the instance from the network, cancels
         all pending requests, and closes the send and receive loops.
         """
-        if self._reconnect_task:
-            _ = self._reconnect_task.cancel()
+        self._user_connected = False
+        while self._reconnect_task is not None:
+            reconnect_task = self._reconnect_task
+            self._reconnect_task = None
+            if reconnect_task is asyncio.current_task():
+                break
+            _ = reconnect_task.cancel()
 
             with contextlib.suppress(asyncio.CancelledError):
-                await self._reconnect_task
+                await reconnect_task
 
         await self._disconnect()
 
@@ -321,6 +328,10 @@ class MTProtoSender:
             await self._disconnect(error=e)
             raise e
 
+        # Transport and auth_key are ready; clear `_reconnecting` right before
+        # spawning the loops (no `await` follows) so they start cleanly without
+        # flipping `_transport_connected()` during retries or auth_key gen.
+        self._reconnecting = False
         loop = helpers.get_running_loop()
         self._log.debug("Starting send loop")
         self._send_loop_handle = loop.create_task(self._send_loop())
@@ -371,133 +382,181 @@ class MTProtoSender:
             await asyncio.sleep(self._delay)
             return False
 
+    def _clear_ping_if_matched(self, state):
+        if (
+            self._ping is not None
+            and isinstance(state.request, PingRequest)
+            and state.request.ping_id == self._ping
+        ):
+            self._ping = None
+
+    def _complete_disconnected(self, error=None):
+        if self.__disconnected is not None and not self.__disconnected.done():
+            if error:
+                self.__disconnected.set_exception(error)
+            else:
+                self.__disconnected.set_result(None)
+
+    def _cancel_queued_and_pending(self, error=None):
+        queued_states = (
+            self._send_queue.drain()
+            if hasattr(self._send_queue, "drain")
+            else []
+        )
+        self._log.debug(
+            "Cancelling %d pending and %d queued message(s)...",
+            len(self._pending_state),
+            len(queued_states),
+        )
+        for state in list(self._pending_state.values()) + queued_states:
+            for s in state if isinstance(state, list) else (state,):
+                if s.future is not None and not s.future.done():
+                    if error and isinstance(s.request, TLRequest):
+                        s.future.set_exception(error)
+                    else:
+                        s.future.cancel()
+
+        self._pending_state.clear()
+        self._pending_ack.clear()
+        self._last_acks.clear()
+
+    async def _cancel_loops(self):
+        current = asyncio.current_task()
+        handles = {}
+        if self._send_loop_handle and self._send_loop_handle is not current:
+            handles["send_loop_handle"] = self._send_loop_handle
+        if self._recv_loop_handle and self._recv_loop_handle is not current:
+            handles["recv_loop_handle"] = self._recv_loop_handle
+        self._send_loop_handle = None
+        self._recv_loop_handle = None
+        if handles:
+            await helpers._cancel(self._log, **handles)
+
     async def _disconnect(self, error=None):
         if self._connection is None:
             self._log.info("Not disconnecting (already have no connection)")
+            self._user_connected = False
+            self._reconnecting = False
+            self._ping = None
+            self._cancel_queued_and_pending(error=error)
+            self._complete_disconnected(error=error)
             return
 
         self._log.info("Disconnecting from %s...", self._connection)
         self._user_connected = False
+        self._reconnecting = False
+        self._ping = None
         try:
             self._log.debug("Closing current connection...")
             await self._connection.disconnect()
         finally:
-            self._log.debug(
-                "Cancelling %d pending message(s)...", len(self._pending_state)
-            )
-            for state in self._pending_state.values():
-                if error and not state.future.done():
-                    state.future.set_exception(error)
-                else:
-                    state.future.cancel()
-
-            self._pending_state.clear()
-            await helpers._cancel(
-                self._log,
-                send_loop_handle=self._send_loop_handle,
-                recv_loop_handle=self._recv_loop_handle,
-            )
-
-            self._log.info("Disconnection from %s complete!", self._connection)
-            self._connection = None
-            self._disconnect_started_at = None
-
-        if self._disconnected and not self._disconnected.done():
-            if error:
-                self._disconnected.set_exception(error)
-            else:
-                self._disconnected.set_result(None)
+            try:
+                self._cancel_queued_and_pending(error=error)
+                await self._cancel_loops()
+            finally:
+                self._log.info("Disconnection from %s complete!", self._connection)
+                self._connection = None
+                self._disconnect_started_at = None
+                self._complete_disconnected(error=error)
 
     async def _reconnect(self, last_error):
         """
         Cleanly disconnects and then reconnects.
         """
-        if self._disconnect_started_at is None:
-            self._disconnect_started_at = time.monotonic()
-        self._log.info("Closing current connection to begin reconnect...")
-        if self._connection is not None:
-            await self._connection.disconnect()
+        self._reconnecting = True
+        self._ping = None
+        try:
+            if self._disconnect_started_at is None:
+                self._disconnect_started_at = time.monotonic()
+            self._log.info("Closing current connection to begin reconnect...")
+            if self._connection is not None:
+                await self._connection.disconnect()
 
-        await helpers._cancel(
-            self._log,
-            send_loop_handle=self._send_loop_handle,
-            recv_loop_handle=self._recv_loop_handle,
-        )
+            await self._cancel_loops()
 
-        # TODO See comment in `_start_reconnect`
-        # Perhaps this should be the last thing to do?
-        # But _connect() creates tasks which may run and,
-        # if they see that reconnecting is True, they will end.
-        # Perhaps that task creation should not belong in connect?
-        self._reconnecting = False
+            # Start with a clean state (and thus session ID) to avoid old msgs
+            self._state.reset()
+            self._pending_ack.clear()
+            self._last_acks.clear()
 
-        # Start with a clean state (and thus session ID) to avoid old msgs
-        self._state.reset()
+            retries = self._retries if self._auto_reconnect else 0
 
-        retries = self._retries if self._auto_reconnect else 0
-
-        attempt = 0
-        ok = True
-        # We're already "retrying" to connect, so we don't want to force retries
-        for attempt in retry_range(retries, force_retry=False):
-            if not self._user_connected:
-                ok = False
-                break
-            try:
-                await self._connect()
-            except (IOError, asyncio.TimeoutError) as e:
-                last_error = e
-                self._log.info(
-                    "Failed reconnection attempt %d with %s",
-                    attempt,
-                    e.__class__.__name__,
-                )
-                await asyncio.sleep(self._delay)
-            except BufferError as e:
-                # TODO there should probably only be one place to except all these errors
-                if isinstance(e, InvalidBufferError) and e.code == 404:
-                    self._log.info(
-                        "Server does not know about the current auth key; the session may need to be recreated"
-                    )
-                    last_error = AuthKeyNotFound()
+            attempt = 0
+            ok = True
+            # We're already "retrying" to connect, so we don't want to force retries
+            for attempt in retry_range(retries, force_retry=False):
+                if not self._user_connected or self._connection is None:
                     ok = False
                     break
+                try:
+                    await self._connect()
+                except (IOError, asyncio.TimeoutError) as e:
+                    last_error = e
+                    self._log.info(
+                        "Failed reconnection attempt %d with %s",
+                        attempt,
+                        e.__class__.__name__,
+                    )
+                    await asyncio.sleep(self._delay)
+                except BufferError as e:
+                    # TODO there should probably only be one place to except all these errors
+                    if isinstance(e, InvalidBufferError) and e.code == 404:
+                        self._log.info(
+                            "Server does not know about the current auth key; the session may need to be recreated"
+                        )
+                        last_error = AuthKeyNotFound()
+                        ok = False
+                        break
+                    else:
+                        self._log.warning("Invalid buffer %s", e)
+
+                except Exception as e:
+                    last_error = e
+                    self._log.exception(
+                        "Unexpected exception reconnecting on " "attempt %d", attempt
+                    )
+
+                    await asyncio.sleep(self._delay)
                 else:
-                    self._log.warning("Invalid buffer %s", e)
+                    if not self._user_connected:
+                        ok = False
+                        break
 
-            except Exception as e:
-                last_error = e
-                self._log.exception(
-                    "Unexpected exception reconnecting on " "attempt %d", attempt
-                )
+                    self._reconnecting = False
+                    live_pending = [
+                        state
+                        for state in self._pending_state.values()
+                        if state.future is None or not state.future.done()
+                    ]
+                    self._pending_state.clear()
+                    self._send_queue.extend(live_pending)
 
-                await asyncio.sleep(self._delay)
+                    if self._disconnect_started_at is not None:
+                        self._last_disconnect_duration = max(
+                            0.0, time.monotonic() - self._disconnect_started_at
+                        )
+                        self._disconnect_started_at = None
+                    else:
+                        self._last_disconnect_duration = None
+
+                    if self._auto_reconnect_callback:
+                        helpers.get_running_loop().create_task(
+                            self._auto_reconnect_callback()
+                        )
+
+                    break
             else:
-                self._send_queue.extend(self._pending_state.values())
-                self._pending_state.clear()
+                ok = False
 
-                if self._disconnect_started_at is not None:
-                    self._last_disconnect_duration = max(
-                        0.0, time.monotonic() - self._disconnect_started_at
-                    )
-                    self._disconnect_started_at = None
-                else:
-                    self._last_disconnect_duration = None
-
-                if self._auto_reconnect_callback:
-                    helpers.get_running_loop().create_task(
-                        self._auto_reconnect_callback()
-                    )
-
-                break
-        else:
-            ok = False
-
-        if not ok:
-            self._log.error("Automatic reconnection failed %d time(s)", attempt)
-            # There may be no error (e.g. automatic reconnection was turned off).
-            error = last_error.with_traceback(None) if last_error else None
-            await self._disconnect(error=error)
+            if not ok:
+                self._log.error("Automatic reconnection failed %d time(s)", attempt)
+                # There may be no error (e.g. automatic reconnection was turned off).
+                error = last_error.with_traceback(None) if last_error else None
+                await self._disconnect(error=error)
+        finally:
+            self._reconnecting = False
+            if self._reconnect_task is asyncio.current_task():
+                self._reconnect_task = None
 
     def _start_reconnect(self, error):
         """Starts a reconnection in the background."""
@@ -510,11 +569,17 @@ class MTProtoSender:
             # receive loop. There can't be two tasks receiving data from
             # the reader, since that causes an error, and the library just
             # gets stuck.
-            # TODO It still gets stuck? Investigate where and why.
             self._reconnecting = True
             self._disconnect_started_at = time.monotonic()
             self._last_disconnect_duration = None
-            self._reconnect_task = helpers.get_running_loop().create_task(self._reconnect(error))
+            self._reconnect_task = helpers.get_running_loop().create_task(
+                self._reconnect(error)
+            )
+
+    @staticmethod
+    def _consume_future_exception(future):
+        if not future.cancelled():
+            future.exception()
 
     def _keepalive_ping(self, rnd_id):
         """
@@ -523,8 +588,9 @@ class MTProtoSender:
         """
         # TODO this is ugly, update loop shouldn't worry about this, sender should
         if self._ping is None:
+            future = self.send(PingRequest(rnd_id))
+            future.add_done_callback(self._consume_future_exception)
             self._ping = rnd_id
-            self.send(PingRequest(rnd_id))
         else:
             self._start_reconnect(None)
 
@@ -564,6 +630,7 @@ class MTProtoSender:
                 )
                 for state in batch:
                     for s in state if isinstance(state, list) else (state,):
+                        self._clear_ping_if_matched(s)
                         if s.future is not None and not s.future.done():
                             s.future.set_exception(violation)
                 continue
@@ -746,8 +813,9 @@ class MTProtoSender:
         if rpc_result.error:
             error = rpc_message_to_error(rpc_result.error, state.request)
             self._send_queue.append(RequestState(MsgsAck([state.msg_id])))
+            self._clear_ping_if_matched(state)
 
-            if not state.future.cancelled():
+            if not state.future.done():
                 state.future.set_exception(error)
         else:
             try:
@@ -756,11 +824,12 @@ class MTProtoSender:
                     result = _sanitize_sensitive_result(state.request, result)
             except Exception as e:
                 # e.g. TypeNotFoundError, should be propagated to caller
-                if not state.future.cancelled():
+                self._clear_ping_if_matched(state)
+                if not state.future.done():
                     state.future.set_exception(e)
             else:
                 self._store_own_updates(result)
-                if not state.future.cancelled():
+                if not state.future.done():
                     state.future.set_result(result)
 
     async def _handle_container(self, message):
@@ -771,7 +840,15 @@ class MTProtoSender:
         """
         self._log.debug("Handling container")
         for inner_message in message.obj.messages:
-            await self._process_message(inner_message)
+            try:
+                await self._process_message(inner_message)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._log.exception(
+                    "Unhandled error while processing container inner message %s",
+                    getattr(inner_message, "msg_id", None),
+                )
 
     async def _handle_gzip_packed(self, message):
         """
@@ -867,7 +944,7 @@ class MTProtoSender:
             self._ping = None
 
         state = self._pending_state.pop(pong.msg_id, None)
-        if state:
+        if state and not state.future.done():
             state.future.set_result(pong)
 
     async def _handle_bad_server_salt(self, message):
@@ -912,9 +989,11 @@ class MTProtoSender:
             self._state._sequence -= 16
         else:
             for state in states:
-                state.future.set_exception(
-                    BadMessageError(state.request, bad_msg.error_code)
-                )
+                self._clear_ping_if_matched(state)
+                if not state.future.done():
+                    state.future.set_exception(
+                        BadMessageError(state.request, bad_msg.error_code)
+                    )
             return
 
         # Messages are to be re-sent once we've corrected the issue
@@ -977,7 +1056,7 @@ class MTProtoSender:
             state = self._pending_state.get(msg_id)
             if state and isinstance(state.request, LogOutRequest):
                 del self._pending_state[msg_id]
-                if not state.future.cancelled():
+                if not state.future.done():
                     state.future.set_result(True)
 
     async def _handle_future_salts(self, message):
@@ -992,7 +1071,7 @@ class MTProtoSender:
         # correct one whenever the salt in use expires.
         self._log.debug("Handling future salts for message %d", message.msg_id)
         state = self._pending_state.pop(message.obj.req_msg_id, None)
-        if state:
+        if state and not state.future.done():
             state.future.set_result(message.obj)
 
     async def _handle_state_forgotten(self, message):
@@ -1028,7 +1107,7 @@ class MTProtoSender:
             return
 
         del self._pending_state[msg_id]
-        if not state.future.cancelled():
+        if not state.future.done():
             state.future.set_result(message.obj)
 
     async def _handle_destroy_auth_key(self, message):
@@ -1043,7 +1122,7 @@ class MTProtoSender:
         for msg_id, state in list(self._pending_state.items()):
             if isinstance(state.request, DestroyAuthKeyRequest):
                 del self._pending_state[msg_id]
-                if not state.future.cancelled():
+                if not state.future.done():
                     state.future.set_result(message.obj)
 
         # If the auth key has been destroyed, that pretty much means the

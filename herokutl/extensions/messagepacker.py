@@ -43,7 +43,17 @@ class MessagePacker:
 
     def extend(self, states):
         self._deque.extend(states)
-        self._ready.set()
+        if self._deque:
+            self._ready.set()
+
+    def drain(self):
+        """
+        Removes and returns all queued states, clearing the ready event.
+        """
+        states = list(self._deque)
+        self._deque.clear()
+        self._ready.clear()
+        return states
 
     async def get(self):
         """
@@ -65,6 +75,8 @@ class MessagePacker:
         # as long as we don't exceed the maximum length of messages.
         while self._deque and len(batch) <= MessageContainer.MAXIMUM_LENGTH:
             state = self._deque.popleft()
+            if state.future is not None and state.future.done():
+                continue
             size += len(state.data) + TLMessage.SIZE_OVERHEAD
 
             if size <= MessageContainer.MAXIMUM_SIZE:
@@ -103,7 +115,8 @@ class MessagePacker:
                 state.request.__class__.__name__,
                 len(state.data),
             )
-            state.future.set_exception(ValueError("Request payload is too big"))
+            if state.future is not None and not state.future.done():
+                state.future.set_exception(ValueError("Request payload is too big"))
 
             size = 0
             continue

@@ -178,6 +178,10 @@ class _DirectDownloadIter(RequestIter):
 
         except errors.FileMigrateError as e:
             self.client._log[__name__].info("File lives in another DC")
+            if self._exported and self._sender:
+                await self.client._return_exported_sender(self._sender)
+                self._sender = None
+                self._exported = False
             self._sender = await self.client._borrow_exported_sender(e.new_dc)
             self._exported = True
             return await self._request()

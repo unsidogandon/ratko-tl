@@ -11,7 +11,7 @@ import datetime
 import pathlib
 import warnings
 
-from .. import utils, version, helpers, __name__ as __base_name__
+from .. import errors, utils, version, helpers, __name__ as __base_name__
 from ..crypto import rsa
 from ..extensions import markdown
 from ..network import MTProtoSender, Connection, ConnectionTcpFull, TcpMTProxy
@@ -903,23 +903,27 @@ class TelegramBaseClient(abc.ABC):
         # If one were to do that, Telegram would reset the connection
         # with no further clues.
         sender = MTProtoSender(None, loggers=self._log)
-        await sender.connect(
-            self._connection(
-                dc.ip_address,
-                dc.port,
-                dc.id,
-                loggers=self._log,
-                proxy=self._proxy,
-                local_addr=self._local_addr,
+        try:
+            await sender.connect(
+                self._connection(
+                    dc.ip_address,
+                    dc.port,
+                    dc.id,
+                    loggers=self._log,
+                    proxy=self._proxy,
+                    local_addr=self._local_addr,
+                )
             )
-        )
-        self._log[__name__].info("Exporting auth for new borrowed sender in %s", dc)
-        auth = await self(functions.auth.ExportAuthorizationRequest(dc_id))
-        self._init_request.query = functions.auth.ImportAuthorizationRequest(
-            id=auth.id, bytes=auth.bytes
-        )
-        req = functions.InvokeWithLayerRequest(LAYER, self._init_request)
-        await sender.send(req)
+            self._log[__name__].info("Exporting auth for new borrowed sender in %s", dc)
+            auth = await self(functions.auth.ExportAuthorizationRequest(dc_id))
+            self._init_request.query = functions.auth.ImportAuthorizationRequest(
+                id=auth.id, bytes=auth.bytes
+            )
+            req = functions.InvokeWithLayerRequest(LAYER, self._init_request)
+            await sender.send(req)
+        except BaseException:
+            await sender.disconnect()
+            raise
         return sender
 
     async def _borrow_exported_sender(self: "TelegramClient", dc_id):
@@ -940,18 +944,48 @@ class TelegramBaseClient(abc.ABC):
                 sender.dc_id = dc_id
                 self._borrowed_senders[dc_id] = (state, sender)
 
-            elif state.need_connect():
-                dc = await self._get_dc(dc_id)
-                await sender.connect(
-                    self._connection(
-                        dc.ip_address,
-                        dc.port,
-                        dc.id,
-                        loggers=self._log,
-                        proxy=self._proxy,
-                        local_addr=self._local_addr,
-                    )
-                )
+            elif (
+                state.need_connect()
+                or not sender.is_connected()
+                or not sender.auth_key
+            ):
+                disconnected = getattr(sender, "_disconnected", None)
+                disconnect_error = None
+                if (
+                    disconnected is not None
+                    and disconnected.done()
+                    and not disconnected.cancelled()
+                ):
+                    disconnect_error = disconnected.exception()
+
+                if not sender.auth_key or isinstance(
+                    disconnect_error, (errors.AuthKeyNotFound, errors.AuthKeyError)
+                ):
+                    # Dead/invalid auth key: tear down the broken sender and
+                    # establish a fresh one with newly exported authorization.
+                    await sender.disconnect()
+                    self._borrowed_senders.pop(dc_id, None)
+                    state = _ExportState()
+                    sender = await self._create_exported_sender(dc_id)
+                    sender.dc_id = dc_id
+                    self._borrowed_senders[dc_id] = (state, sender)
+                else:
+                    await sender.disconnect()
+                    try:
+                        dc = await self._get_dc(dc_id)
+                        await sender.connect(
+                            self._connection(
+                                dc.ip_address,
+                                dc.port,
+                                dc.id,
+                                loggers=self._log,
+                                proxy=self._proxy,
+                                local_addr=self._local_addr,
+                            )
+                        )
+                    except BaseException:
+                        state._connected = False
+                        raise
 
             state.add_borrow()
             return sender
@@ -965,7 +999,9 @@ class TelegramBaseClient(abc.ABC):
             self._log[__name__].debug(
                 "Returning borrowed sender for dc_id %d", sender.dc_id
             )
-            state, _ = self._borrowed_senders[sender.dc_id]
+            state, current = self._borrowed_senders.get(sender.dc_id, (None, None))
+            if state is None or current is not sender:
+                return
             state.add_return()
 
     async def _clean_exported_senders(self: "TelegramClient"):
@@ -1002,7 +1038,6 @@ class TelegramBaseClient(abc.ABC):
             loop=self.loop,
         )
 
-        session.auth_key = self._sender.auth_key
         await client._sender.connect(
             self._connection(
                 session.server_address,
