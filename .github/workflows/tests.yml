@@ -1,0 +1,69 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - "3.10"
+          - "3.11"
+          - "3.12"
+          - "3.13"
+          - "3.14"
+          - "3.15"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Build and install herokutl
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+
+      - name: Verify compiled extension & bytecode
+        run: |
+          python -I -c 'import compileall, pathlib, herokutl, herokutl._security as sec;
+          pkg_dir = pathlib.Path(herokutl.__file__).resolve().parent;
+          sec_path = pathlib.Path(sec.__file__).resolve();
+          assert sec_path.suffix in (".so", ".pyd"), f"Expected compiled _security extension, got {sec_path}";
+          print(f"herokutl {herokutl.__version__} ({pkg_dir}), _security={sec_path.name}");
+          assert compileall.compile_dir(str(pkg_dir), quiet=1)'
+
+      - name: Run unittest suite
+        run: |
+          python -I -c 'import pathlib, sys, unittest;
+          tests_dir = pathlib.Path("tests").resolve();
+          repo_root = tests_dir.parent;
+          sys.path.insert(0, str(tests_dir));
+          import herokutl;
+          pkg_path = pathlib.Path(herokutl.__file__).resolve();
+          assert repo_root not in pkg_path.parents, f"Imported unbuilt source tree {pkg_path}";
+          test_names = [p.stem for p in sorted(tests_dir.glob("test_*.py"))];
+          assert test_names, "No test_*.py modules found";
+          loader = unittest.defaultTestLoader;
+          suite = unittest.TestSuite([loader.loadTestsFromName(name) for name in test_names]);
+          res = unittest.TextTestRunner(verbosity=1).run(suite);
+          sys.exit(0 if res.wasSuccessful() else 1)'
