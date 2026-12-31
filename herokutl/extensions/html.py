@@ -87,8 +87,8 @@ class HTMLToTelegramParser(HTMLParser):
                 if attrs:
                     for k, v in reversed(attrs):
                         if k == 'class':
-                            if v is not None:
-                                pre.language = v[len('language-'):]
+                            if v is not None and v.startswith('language-'):
+                                pre.language = del_surrogate(v[len('language-'):])
                             break
                 return
             EntityType = MessageEntityCode
@@ -147,9 +147,12 @@ class HTMLToTelegramParser(HTMLParser):
             args = {'document_id': emoji_id}
         elif tag == 'date':
             attrs_dict = dict(attrs)
+            raw_dt = attrs_dict.get('date')
+            if not isinstance(raw_dt, str):
+                return
             try:
-                dt = datetime.datetime.fromisoformat(attrs_dict['date'])
-            except (KeyError, ValueError):
+                dt = datetime.datetime.fromisoformat(raw_dt)
+            except (ValueError, TypeError):
                 return
             EntityType = MessageEntityFormattedDate
             args = {'date': dt}
@@ -173,6 +176,7 @@ class HTMLToTelegramParser(HTMLParser):
             if url:
                 text = url
 
+        text = add_surrogate(text)
         n = len(text)
         if self._building_entities:
             for entity in self._building_entities.values():
@@ -190,9 +194,12 @@ class HTMLToTelegramParser(HTMLParser):
             self.entities.append(entity)
 
 
-_SPECIAL_HTML_RE = re.compile(r"<(?:!|\?|script\b|style\b|textarea\b|title\b)", re.IGNORECASE)
+_SPECIAL_HTML_RE = re.compile(
+    r"<(?:!|\?|(?:script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)\b)",
+    re.IGNORECASE,
+)
 _FAST_TAG_RE = re.compile(
-    r"<(/?)([a-zA-Z][a-zA-Z0-9:-]*)(?:\s+([^\s<>\"'][^<>\"']*(?:\"[^\"]*\"|'[^']*'[^<>\"']*)*))?(/?)\s*>"
+    r"<(/?)([a-zA-Z][a-zA-Z0-9:-]*)(?:\s+([^\s<>\"'][^<>\"']*(?:(?:\"[^\"]*\"|'[^']*')[^<>\"']*)*))?(/?)\s*>"
 )
 _ATTR_RE = re.compile(
     r"\s*([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'<>`]+)))?"
@@ -221,7 +228,7 @@ def _parse_attrs_fast(raw: str):
             if val is not None and val.startswith("="):
                 return None
         if val is not None and "&" in val:
-            val = unescape(val)
+            val = add_surrogate(unescape(val))
         out[m.group(1).lower()] = val
         pos = m.end()
     return out
@@ -248,7 +255,7 @@ def _fast_parse_html(src: str):
             if "<" in data:
                 return None
             if "&" in data:
-                data = unescape(data)
+                data = add_surrogate(unescape(data))
             if open_tags and open_tags[-1] == "a":
                 url = open_meta[-1]
                 if url:
@@ -299,8 +306,8 @@ def _fast_parse_html(src: str):
                             if attrs is None:
                                 return None
                             cls_val = attrs.get("class")
-                            if cls_val is not None:
-                                pre.language = cls_val[len("language-"):]
+                            if cls_val is not None and cls_val.startswith("language-"):
+                                pre.language = del_surrogate(cls_val[len("language-"):])
                         EntityType = None
                     else:
                         EntityType = MessageEntityCode
@@ -353,14 +360,14 @@ def _fast_parse_html(src: str):
                     if attrs is None:
                         return None
                     raw_dt = attrs.get("date")
-                    if raw_dt is not None:
+                    if isinstance(raw_dt, str):
                         try:
                             dt = datetime.datetime.fromisoformat(raw_dt)
                             EntityType = MessageEntityFormattedDate
                             args = {"date": dt}
                             for flag, attr_name in _DATE_FLAGS:
                                 args[flag] = attr_name in attrs
-                        except ValueError:
+                        except (ValueError, TypeError):
                             EntityType = None
 
                 if EntityType is not None and tag not in building:
@@ -376,7 +383,7 @@ def _fast_parse_html(src: str):
         if "<" in data:
             return None
         if "&" in data:
-            data = unescape(data)
+            data = add_surrogate(unescape(data))
         if open_tags and open_tags[-1] == "a":
             url = open_meta[-1]
             if url:
@@ -410,6 +417,7 @@ def parse(html: str) -> Tuple[str, List[TypeMessageEntity]]:
     else:
         parser = HTMLToTelegramParser()
         parser.feed(surrogated)
+        parser.close()
         raw_text, entities = parser.text, parser.entities
 
     text = strip_text(raw_text, entities)
@@ -432,8 +440,8 @@ ENTITY_TO_FORMATTER = {
     MessageEntityPre: lambda e, _: (
         '<pre><code class="language-{}">'.format(escape(e.language)), '</code></pre>'
     ) if e.language else ('<pre>', '</pre>'),
-    MessageEntityEmail: lambda _, t: ('<a href="mailto:{}">'.format(t), '</a>'),
-    MessageEntityUrl: lambda _, t: ('<a href="{}">'.format(t), '</a>'),
+    MessageEntityEmail: lambda _, t: ('<a href="mailto:{}">'.format(escape(t)), '</a>'),
+    MessageEntityUrl: lambda _, t: ('<a href="{}">'.format(escape(t)), '</a>'),
     MessageEntityTextUrl: lambda e, _: ('<a href="{}">'.format(escape(e.url)), '</a>'),
     MessageEntityMentionName: lambda e, _: ('<a href="tg://user?id={}">'.format(e.user_id), '</a>'),
     MessageEntityCustomEmoji: lambda e, _: ('<tg-emoji emoji-id="{}">'.format(e.document_id), '</tg-emoji>'),
@@ -467,6 +475,7 @@ def unparse(text: str, entities: Iterable[TypeMessageEntity]) -> str:
         entities = (entities,)
 
     text = add_surrogate(text)
+    text_len = len(text)
     insert_at = []
     for i, entity in enumerate(entities):
         s = entity.offset
@@ -474,12 +483,17 @@ def unparse(text: str, entities: Iterable[TypeMessageEntity]) -> str:
         delimiter = ENTITY_TO_FORMATTER.get(type(entity), None)
         if delimiter:
             if callable(delimiter):
-                delimiter = delimiter(entity, text[s:e])
+                s_snap = s
+                while within_surrogate(text, s_snap, length=text_len):
+                    s_snap += 1
+                e_snap = e
+                while within_surrogate(text, e_snap, length=text_len):
+                    e_snap += 1
+                delimiter = delimiter(entity, text[s_snap:e_snap])
             insert_at.append((s, i, delimiter[0]))
             insert_at.append((e, -i, delimiter[1]))
 
     insert_at.sort(key=lambda t: (t[0], t[1]))
-    text_len = len(text)
     if insert_at and (insert_at[0][0] < 0 or insert_at[-1][0] > text_len):
         # Malformed out-of-bounds offset: preserve legacy concatenation semantics
         next_escape_bound = text_len

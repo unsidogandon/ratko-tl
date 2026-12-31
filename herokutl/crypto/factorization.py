@@ -26,6 +26,8 @@ class Factorization:
             raise ValueError("pq must be composite")
         if pq % 2 == 0:
             return 2, pq // 2
+        if miller_rabin_primality_testing(pq, 16):
+            raise ValueError("pq must be composite")
 
         # cryptg ships a Rust implementation of the same Pollard-Brent
         # algorithm; it is several times faster than pure Python and is
@@ -35,7 +37,7 @@ class Factorization:
         # path is restricted to login-sized composites; everything
         # else goes straight to the pure Python implementation, which
         # always terminates.
-        if pq >= 2 ** 32 and not miller_rabin_primality_testing(pq, 16):
+        if pq >= 2 ** 32:
             try:
                 from cryptg import factorize_pq_pair
             except ImportError:
@@ -51,49 +53,51 @@ class Factorization:
                     # microseconds long
                     pass
                 else:
-                    if p * q == pq and 1 < p < q:
+                    if p * q == pq and 1 < p <= q:
                         return p, q
 
-        y, c, m = randint(1, pq - 1), randint(1, pq - 1), randint(1, pq - 1)
-        g = r = q = 1
-        x = ys = 0
         steps = 0
+        while True:
+            y, c, m = randint(1, pq - 1), randint(1, pq - 1), randint(1, pq - 1)
+            g = r = q = 1
+            x = ys = 0
 
-        while g == 1:
-            x = y
-            for i in range(r):
-                steps += 1
-                if steps > max_steps:
-                    raise ValueError("Factorization work limit exceeded")
-                y = (pow(y, 2, pq) + c) % pq
-
-            k = 0
-            while k < r and g == 1:
-                ys = y
-                for i in range(min(m, r - k)):
+            while g == 1:
+                x = y
+                for _ in range(r):
                     steps += 1
                     if steps > max_steps:
                         raise ValueError("Factorization work limit exceeded")
                     y = (pow(y, 2, pq) + c) % pq
-                    q = q * (abs(x - y)) % pq
 
-                g = cls.gcd(q, pq)
-                k += m
+                k = 0
+                while k < r and g == 1:
+                    ys = y
+                    for _ in range(min(m, r - k)):
+                        steps += 1
+                        if steps > max_steps:
+                            raise ValueError("Factorization work limit exceeded")
+                        y = (pow(y, 2, pq) + c) % pq
+                        q = q * (abs(x - y)) % pq
 
-            r *= 2
+                    g = cls.gcd(q, pq)
+                    k += m
 
-        if g == pq:
-            while True:
-                steps += 1
-                if steps > max_steps:
-                    raise ValueError("Factorization work limit exceeded")
-                ys = (pow(ys, 2, pq) + c) % pq
-                g = cls.gcd(abs(x - ys), pq)
-                if g > 1:
-                    break
+                r *= 2
 
-        p, q = g, pq // g
-        return (p, q) if p < q else (q, p)
+            if g == pq:
+                while True:
+                    steps += 1
+                    if steps > max_steps:
+                        raise ValueError("Factorization work limit exceeded")
+                    ys = (pow(ys, 2, pq) + c) % pq
+                    g = cls.gcd(abs(x - ys), pq)
+                    if g > 1:
+                        break
+
+            if 1 < g < pq:
+                p, q = g, pq // g
+                return (p, q) if p < q else (q, p)
 
     @staticmethod
     def gcd(a, b):

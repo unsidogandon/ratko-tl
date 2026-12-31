@@ -168,6 +168,10 @@ async def _is_session_file(file: typing.Any) -> bool:
 # ── end session-file / sensitive-file protection ───────────────────────────
 
 
+class _SessionFileRefusedError(ValueError):
+    """Internal sentinel raised when a sensitive session/config file upload is refused."""
+
+
 class _CacheType:
     """Like functools.partial but pretends to be the wrapped class."""
 
@@ -189,7 +193,10 @@ def _resize_photo_if_needed(
     if (
         not is_image
         or PIL is None
-        or (isinstance(file, io.IOBase) and not file.seekable())
+        or (
+            not isinstance(file, (str, bytes))
+            and (not isinstance(file, io.IOBase) or not file.seekable())
+        )
     ):
         return file
 
@@ -605,6 +612,8 @@ class UploadMethods:
         else:
             if await _is_session_file(file):
                 return "Session detected! Refused."
+        if thumb and await _is_session_file(thumb):
+            return "Session detected! Refused."
         # ───────────────────────────────────────────────────────────────────
 
         # TODO Properly implement allow_cache to reuse the sha256 of the file
@@ -662,36 +671,39 @@ class UploadMethods:
                 )
 
             result = []
-            while file:
-                result += await self._send_album(
-                    entity,
-                    file[:10],
-                    caption=captions[:10],
-                    formatting_entities=formatting_entities[:10],
-                    progress_callback=used_callback,
-                    reply_to=reply_to,
-                    parse_mode=parse_mode,
-                    silent=silent,
-                    schedule=schedule,
-                    supports_streaming=supports_streaming,
-                    clear_draft=clear_draft,
-                    force_document=force_document,
-                    background=background,
-                    spoiler=spoiler,
-                    ttl=ttl,
-                    send_as=send_as,
-                    message_effect_id=message_effect_id,
-                    noforwards=noforwards,
-                    update_stickersets_order=update_stickersets_order,
-                    invert_media=invert_media,
-                    quick_reply_shortcut=quick_reply_shortcut,
-                    allow_paid_floodskip=allow_paid_floodskip,
-                    allow_paid_stars=allow_paid_stars,
-                )
-                file = file[10:]
-                captions = captions[10:]
-                formatting_entities = formatting_entities[10:]
-                sent_count += 10
+            try:
+                while file:
+                    result += await self._send_album(
+                        entity,
+                        file[:10],
+                        caption=captions[:10],
+                        formatting_entities=formatting_entities[:10],
+                        progress_callback=used_callback,
+                        reply_to=reply_to,
+                        parse_mode=parse_mode,
+                        silent=silent,
+                        schedule=schedule,
+                        supports_streaming=supports_streaming,
+                        clear_draft=clear_draft,
+                        force_document=force_document,
+                        background=background,
+                        spoiler=spoiler,
+                        ttl=ttl,
+                        send_as=send_as,
+                        message_effect_id=message_effect_id,
+                        noforwards=noforwards,
+                        update_stickersets_order=update_stickersets_order,
+                        invert_media=invert_media,
+                        quick_reply_shortcut=quick_reply_shortcut,
+                        allow_paid_floodskip=allow_paid_floodskip,
+                        allow_paid_stars=allow_paid_stars,
+                    )
+                    file = file[10:]
+                    captions = captions[10:]
+                    formatting_entities = formatting_entities[10:]
+                    sent_count += 10
+            except _SessionFileRefusedError:
+                return "Session detected! Refused."
 
             return result
 
@@ -700,22 +712,25 @@ class UploadMethods:
         else:
             caption, msg_entities = await self._parse_message_text(caption, parse_mode)
 
-        file_handle, media, image = await self._file_to_media(
-            file,
-            force_document=force_document,
-            mime_type=mime_type,
-            file_size=file_size,
-            progress_callback=progress_callback,
-            attributes=attributes,
-            allow_cache=allow_cache,
-            thumb=thumb,
-            voice_note=voice_note,
-            video_note=video_note,
-            supports_streaming=supports_streaming,
-            ttl=ttl,
-            nosound_video=nosound_video,
-            spoiler=spoiler,
-        )
+        try:
+            file_handle, media, image = await self._file_to_media(
+                file,
+                force_document=force_document,
+                mime_type=mime_type,
+                file_size=file_size,
+                progress_callback=progress_callback,
+                attributes=attributes,
+                allow_cache=allow_cache,
+                thumb=thumb,
+                voice_note=voice_note,
+                video_note=video_note,
+                supports_streaming=supports_streaming,
+                ttl=ttl,
+                nosound_video=nosound_video,
+                spoiler=spoiler,
+            )
+        except _SessionFileRefusedError:
+            return "Session detected! Refused."
 
         # e.g. invalid cast from :tl:`MessageMediaWebPage`
         if not media:
@@ -778,7 +793,9 @@ class UploadMethods:
         # ── session-file guard for every file in the album ─────────────────
         for _f in files:
             if await _is_session_file(_f):
-                raise ValueError("Session file detected in album; upload refused.")
+                raise _SessionFileRefusedError(
+                    "Session file detected in album; upload refused."
+                )
         # ───────────────────────────────────────────────────────────────────
 
         # We don't care if the user wants to avoid cache, we will use it
@@ -793,18 +810,33 @@ class UploadMethods:
         entity = await self.get_input_entity(entity)
         if not utils.is_list_like(caption):
             caption = (caption,)
-        if not all(isinstance(obj, list) for obj in formatting_entities):
-            formatting_entities = (formatting_entities,)
+        else:
+            caption = list(caption)
+
+        if formatting_entities is not None and utils.is_list_like(formatting_entities):
+            formatting_entities = list(formatting_entities)
 
         captions = []
         # If the formatting_entities argument is provided, we don't use parse_mode
         if formatting_entities:
-            # Pop from the end (so reverse)
-            capt_with_ent = itertools.zip_longest(
-                reversed(caption), reversed(formatting_entities), fillvalue=None
+            if not utils.is_list_like(formatting_entities):
+                formatting_entities = ([formatting_entities],)
+            elif not all(
+                utils.is_list_like(obj) or obj is None for obj in formatting_entities
+            ):
+                formatting_entities = (formatting_entities,)
+            else:
+                formatting_entities = [
+                    list(obj) if obj is not None else None
+                    for obj in formatting_entities
+                ]
+            # Zip forward first so mismatched lengths align from index 0,
+            # then reverse so we can pop from the end in file order.
+            capt_with_ent = list(
+                itertools.zip_longest(caption, formatting_entities, fillvalue=None)
             )
-            for msg_caption, msg_entities in capt_with_ent:
-                captions.append((msg_caption, msg_entities))
+            for msg_caption, msg_entities in reversed(capt_with_ent):
+                captions.append((msg_caption or "", msg_entities))
         else:
             for c in reversed(caption):  # Pop from the end (so reverse)
                 captions.append(await self._parse_message_text(c or "", parse_mode))
@@ -838,6 +870,10 @@ class UploadMethods:
                 nosound_video=True,
                 spoiler=spoiler,
             )
+            if not fm:
+                raise ValueError(
+                    "Failed to convert {!r} to media (refused or invalid)".format(file)
+                )
             if isinstance(
                 fm, (types.InputMediaUploadedPhoto, types.InputMediaPhotoExternal)
             ):
@@ -1139,8 +1175,8 @@ class UploadMethods:
             file = str(file.absolute())
 
         # ── session-file guard at the media-conversion layer ───────────────
-        if await _is_session_file(file):
-            return None, None, None
+        if await _is_session_file(file) or (thumb and await _is_session_file(thumb)):
+            raise _SessionFileRefusedError("Session detected! Refused.")
         # ───────────────────────────────────────────────────────────────────
 
         is_image = utils.is_image(file)
@@ -1179,15 +1215,50 @@ class UploadMethods:
 
         media = None
         file_handle = None
+        thumb_handle = None
+        doc_attributes = None
+        doc_mime_type = None
 
-        if isinstance(file, (types.InputFile, types.InputFileBig)):
+        is_input_file = isinstance(file, (types.InputFile, types.InputFileBig))
+        is_uploadable = not is_input_file and (
+            not isinstance(file, str) or os.path.isfile(file)
+        )
+
+        # In the document branch, validate/upload `thumb` BEFORE uploading the
+        # main `file` so a blocked non-seekable thumb never transmits parts of
+        # the main file before refusal.
+        if not as_image and (is_input_file or is_uploadable):
+            doc_attributes, doc_mime_type = utils.get_attributes(
+                file,
+                mime_type=mime_type,
+                attributes=attributes,
+                force_document=force_document and not is_image,
+                voice_note=voice_note,
+                video_note=video_note,
+                supports_streaming=supports_streaming,
+                thumb=thumb,
+            )
+            if thumb:
+                thumb_to_upload = (
+                    str(thumb.absolute())
+                    if isinstance(thumb, pathlib.Path)
+                    else thumb
+                )
+                thumb_handle = await self.upload_file(thumb_to_upload)
+                if not isinstance(thumb_handle, (types.InputFile, types.InputFileBig)):
+                    raise _SessionFileRefusedError("Session detected! Refused.")
+
+        if is_input_file:
             file_handle = file
-        elif not isinstance(file, str) or os.path.isfile(file):
+        elif is_uploadable:
+            resized = _resize_photo_if_needed(file, as_image)
             file_handle = await self.upload_file(
-                _resize_photo_if_needed(file, as_image),
-                file_size=file_size,
+                resized,
+                file_size=None if resized is not file else file_size,
                 progress_callback=progress_callback,
             )
+            if not isinstance(file_handle, (types.InputFile, types.InputFileBig)):
+                raise _SessionFileRefusedError("Session detected! Refused.")
         elif re.match("https?://", file):
             if as_image:
                 media = types.InputMediaPhotoExternal(
@@ -1216,35 +1287,17 @@ class UploadMethods:
                 file_handle, ttl_seconds=ttl, spoiler=spoiler
             )
         else:
-            attributes, mime_type = utils.get_attributes(
-                file,
-                mime_type=mime_type,
-                attributes=attributes,
-                force_document=force_document and not is_image,
-                voice_note=voice_note,
-                video_note=video_note,
-                supports_streaming=supports_streaming,
-                thumb=thumb,
-            )
-
-            if not thumb:
-                thumb = None
-            else:
-                if isinstance(thumb, pathlib.Path):
-                    thumb = str(thumb.absolute())
-                thumb = await self.upload_file(thumb, file_size=file_size)
-
             # setting `nosound_video` to `True` doesn't affect videos with sound
             # instead it prevents sending silent videos as GIFs
             nosound_video = (
-                nosound_video if mime_type.split("/")[0] == "video" else None
+                nosound_video if doc_mime_type.split("/")[0] == "video" else None
             )
 
             media = types.InputMediaUploadedDocument(
                 file=file_handle,
-                mime_type=mime_type,
-                attributes=attributes,
-                thumb=thumb,
+                mime_type=doc_mime_type,
+                attributes=doc_attributes,
+                thumb=thumb_handle,
                 force_file=force_document and not is_image,
                 spoiler=spoiler,
                 ttl_seconds=ttl,

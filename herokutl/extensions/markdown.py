@@ -195,12 +195,18 @@ def parse(message, delimiters=None, url_re=None):
                     out_len += i - cursor
 
                 rel_end_old = end - i
+                open_end = out_len + dlen
+                close_start = out_len + rel_end_old
+                close_end = close_start + dlen
                 # Adjust active enclosing entities (stored in global output coords)
                 for prev in active:
-                    if prev.offset <= out_len and prev.offset + prev.length >= out_len + rel_end_old + dlen:
-                        prev.length -= dlen * 2
-                    else:
-                        prev.length -= dlen
+                    prev_start = prev.offset
+                    prev_end = prev_start + prev.length
+                    removed = (
+                        max(0, min(prev_end, open_end) - max(prev_start, out_len))
+                        + max(0, min(prev_end, close_end) - max(prev_start, close_start))
+                    )
+                    prev.length -= removed
 
                 if ent_cls is MessageEntityPre:
                     new_ent = ent_cls(out_len, inner_len, "")
@@ -243,9 +249,17 @@ def parse(message, delimiters=None, url_re=None):
 
         if active:
             active = [e for e in active if e.offset + e.length > cur_out_pos]
-            delim_size = m_end - m_start - link_len
+            g1_start = cur_out_pos + (m.start(1) - m_start)
+            g1_end = cur_out_pos + (m.end(1) - m_start)
+            m_end_out = cur_out_pos + (m_end - m_start)
             for prev in active:
-                prev.length -= delim_size
+                prev_start = prev.offset
+                prev_end = prev_start + prev.length
+                removed = (
+                    max(0, min(prev_end, g1_start) - max(prev_start, cur_out_pos))
+                    + max(0, min(prev_end, m_end_out) - max(prev_start, g1_end))
+                )
+                prev.length -= removed
 
         if m_start > cursor:
             out_parts.append(message[cursor:m_start])

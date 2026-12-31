@@ -829,7 +829,7 @@ class Message(ChatGetter, SenderGetter, TLObject):
                 await self.get_input_chat() if self.is_channel else None,
                 ids=types.InputMessageReplyTo(self.id),
             )
-            if not self._reply_message:
+            if not self._reply_message and self.reply_to.reply_to_msg_id is not None:
                 # ...unless the current message got deleted.
                 #
                 # If that's the case, give it a second chance accessing
@@ -848,7 +848,11 @@ class Message(ChatGetter, SenderGetter, TLObject):
         with ``entity`` already set.
         """
         if self._client:
-            if 'reply_to' not in kwargs and self.reply_to and self.reply_to.forum_topic:
+            if (
+                'reply_to' not in kwargs
+                and isinstance(self.reply_to, types.MessageReplyHeader)
+                and self.reply_to.forum_topic
+            ):
                 kwargs['reply_to'] = self.reply_to.reply_to_top_id or self.reply_to.reply_to_msg_id
             return await self._client.send_message(
                 await self.get_input_chat(), *args, **kwargs

@@ -1782,7 +1782,14 @@ class MessageMethods:
             return None
 
         if not isinstance(message, types.Message):
-            message = (await self.get_messages(peer, ids=[msg_id]))[0]
+            fetched = await self.get_messages(peer, ids=[msg_id])
+            message = fetched[0] if fetched else None
+            if message is None:
+                return ""
+
+        text = raw_text or getattr(message, "raw_text", None)
+        if text is None:
+            return ""
 
         result = await self(
             functions.messages.TranslateTextRequest(
@@ -1790,8 +1797,8 @@ class MessageMethods:
                 id=[msg_id],
                 text=[
                     types.TextWithEntities(
-                        raw_text or message.raw_text,
-                        entities or message.entities or [],
+                        text,
+                        entities or getattr(message, "entities", None) or [],
                     )
                 ],
                 to_lang=to_lang,
@@ -1847,14 +1854,18 @@ class MessageMethods:
                 _result.append(rc)
         reaction = _result[::-1]
 
-        me = self.heroku_me
+        me = getattr(self, "heroku_me", None)
+        if me is None:
+            me = await self.get_me()
         cfg = await self.appconfig
+        is_premium = bool(getattr(me, "premium", False))
+        is_bot = bool(getattr(me, "bot", False))
         reactions_limit = int(
             cfg.get("reactions_user_max_premium", 3)
-            if me.premium
-            else cfg.get("reactions_user_max_default", 1) if not me.bot else 1
+            if is_premium
+            else cfg.get("reactions_user_max_default", 1) if not is_bot else 1
         )
-        reaction = reaction[-reactions_limit:]
+        reaction = reaction[-reactions_limit:] if reactions_limit > 0 else []
 
         message = utils.get_message_id(message) or 0
 
@@ -1872,9 +1883,12 @@ class MessageMethods:
             if isinstance(update, types.UpdateEditMessage):
                 return update.message.reactions
 
-    async def set_quick_reaction(self: "TelegramClient", reaction: "hints.Reaction"):
+    async def set_quick_reaction(
+        self: "TelegramClient", reaction: "typing.Optional[hints.Reaction]" = None
+    ):
+        converted = utils.convert_reaction(reaction)
         request = functions.messages.SetDefaultReactionRequest(
-            reaction=utils.convert_reaction(reaction)
+            reaction=converted[0] if converted else types.ReactionEmpty()
         )
         return await self(request)
 

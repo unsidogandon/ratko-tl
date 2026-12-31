@@ -74,9 +74,9 @@ def within_surrogate(text, index, *, length=None):
     """
     limit = len(text) if length is None else length
     return (
-        1 < index < limit  # in bounds
-        and "\ud800" <= text[index - 1] <= "\udbff"  # previous is
-        and "\ud800" <= text[index] <= "\udfff"  # current is
+        0 < index < limit  # in bounds
+        and "\ud800" <= text[index - 1] <= "\udbff"  # previous is high surrogate
+        and "\udc00" <= text[index] <= "\udfff"  # current is low surrogate
     )
 
 
@@ -107,7 +107,7 @@ def strip_text(text, entities):
     kept = []
     for e in entities:
         length = e.length
-        if length == 0:
+        if length <= 0:
             continue
 
         offset = e.offset
@@ -379,7 +379,7 @@ class _FileStream(io.IOBase):
             if seekable:
                 pos = await _maybe_await(self._file.tell())
                 await _maybe_await(self._file.seek(0, os.SEEK_END))
-                self._size = await _maybe_await(self._file.tell())
+                self._size = max(0, (await _maybe_await(self._file.tell())) - pos)
                 await _maybe_await(self._file.seek(pos, os.SEEK_SET))
             else:
                 _log.warning(

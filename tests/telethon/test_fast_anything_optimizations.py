@@ -179,11 +179,12 @@ def test_markdown_boundary_and_nesting_edge_cases():
         text, ents = markdown.parse(src)
         unparsed = markdown.unparse(text, ents)
         assert isinstance(unparsed, str)
-    # Specifically verify **[link]**(https://example.org) drops negative-length bold
+    # Specifically verify **[link]**(https://example.org) computes exact overlap (no negative-length bold)
     # while **[link](https://example.org)** preserves both bold and url
     t, e = markdown.parse("**[link]**(https://example.org)")
     assert t == "link"
-    assert len(e) == 1 and isinstance(e[0], MessageEntityTextUrl) and e[0].url == "https://example.org"
+    assert any(isinstance(x, MessageEntityBold) and x.offset == 0 and x.length == 4 for x in e)
+    assert any(isinstance(x, MessageEntityTextUrl) and x.url == "https://example.org" for x in e)
 
     t2, e2 = markdown.parse("**[link](https://example.org)**")
     assert t2 == "link"

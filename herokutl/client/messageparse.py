@@ -91,7 +91,7 @@ class MessageParseMethods:
 
         for i in reversed(range(len(msg_entities))):
             e = msg_entities[i]
-            if not e.length:
+            if e.length <= 0:
                 # 0-length MessageEntity is no longer valid #3884.
                 # Because the user can provide their own parser (with reasonable 0-length
                 # entities), strip them here rather than fixing the built-in parsers.

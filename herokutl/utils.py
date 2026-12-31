@@ -1723,30 +1723,43 @@ def _photo_size_byte_count(size):
 
 def convert_reaction(  # skip merge
     reaction: "typing.Optional[hints.Reaction]" = None,  # type: ignore
-) -> "typing.Optional[typing.Union[typing.List[types.ReactionEmoji], typing.List[types.ReactionCustomEmoji]]]":  # type: ignore
+) -> "typing.Optional[typing.List[types.TypeReaction]]":  # type: ignore
     """
-    Converts a reaction to a list of :tl:`ReactionEmoji` or :tl:`ReactionCustomEmoji`.
+    Converts a reaction to a list of :tl:`TypeReaction`
+    (such as :tl:`ReactionEmoji` or :tl:`ReactionCustomEmoji`).
     """
-    if not reaction:
+    if not reaction or isinstance(reaction, bool):
         return None
 
     if isinstance(reaction, str):
-        reaction = types.ReactionEmoji(reaction)
+        return [types.ReactionEmoji(reaction)]
 
     if isinstance(reaction, int):
-        reaction = types.ReactionCustomEmoji(reaction)
+        return [types.ReactionCustomEmoji(reaction)]
 
-    if isinstance(reaction, (types.ReactionEmoji, types.ReactionCustomEmoji)):
-        reaction = [reaction]
+    if isinstance(
+        reaction,
+        (
+            types.ReactionEmpty,
+            types.ReactionEmoji,
+            types.ReactionCustomEmoji,
+            types.ReactionPaid,
+        ),
+    ):
+        return [reaction]
 
+    result = []
     for r in reaction:
+        if isinstance(r, bool):
+            continue
         if isinstance(r, str):
-            reaction[reaction.index(r)] = types.ReactionEmoji(r)
+            result.append(types.ReactionEmoji(r))
+        elif isinstance(r, int):
+            result.append(types.ReactionCustomEmoji(r))
+        elif r is not None:
+            result.append(r)
 
-        if isinstance(r, int):
-            reaction[reaction.index(r)] = types.ReactionCustomEmoji(r)
-
-    return reaction
+    return result
 
 
 def get_input_reply_to(  # skip merge
