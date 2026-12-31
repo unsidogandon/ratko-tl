@@ -41,8 +41,10 @@ def _resolve_input_peer(client, peer):
 
     if isinstance(peer, types.PeerChannel):
         expected_input_type = types.InputPeerChannel
+        expected_entity_type = EntityType.CHANNEL
     elif isinstance(peer, types.PeerUser):
         expected_input_type = types.InputPeerUser
+        expected_entity_type = EntityType.USER
     else:
         return None
 
@@ -53,7 +55,10 @@ def _resolve_input_peer(client, peer):
     cached = None
     if cache is not None:
         try:
-            cached = cache.get(bare_id)
+            try:
+                cached = cache.get(bare_id, expected_entity_type)
+            except TypeError:
+                cached = cache.get(bare_id)
             input_peer = cached._as_input_peer() if cached is not None else None
         except AttributeError:
             cached = None

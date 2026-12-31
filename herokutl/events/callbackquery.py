@@ -219,9 +219,13 @@ class CallbackQuery(EventBuilder):
             if not getattr(self._input_sender, "access_hash", True):
                 # getattr with True to handle the InputPeerSelf() case
                 try:
-                    self._input_sender = self._client._mb_entity_cache.get(
-                        utils.resolve_id(self._sender_id)[0]
-                    )._as_input_peer()
+                    bare_id, peer_cls = utils.resolve_id(self._sender_id)
+                    if peer_cls is types.PeerChat:
+                        self._input_sender = types.InputPeerChat(bare_id)
+                    else:
+                        self._input_sender = self._client._mb_entity_cache.get(
+                            bare_id, peer_cls
+                        )._as_input_peer()
                 except AttributeError:
                     m = await self.get_message()
                     if m:

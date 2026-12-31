@@ -597,9 +597,19 @@ class TelegramBaseClient(abc.ABC):
         try:
             # See comment when saving entities to understand this hack
             self_entity = self.session.get_input_entity(0)  # skip maybe_async
-            self_id = self_entity.access_hash
-            self_user = self.session.get_input_entity(self_id)  # skip maybe_async
-            self._mb_entity_cache.set_self_user(self_id, None, self_user.access_hash)
+            self_id = (
+                self_entity.access_hash
+                if isinstance(self_entity, types.InputPeerUser)
+                else None
+            )
+            if self_id:
+                self_user = self.session.get_input_entity(
+                    types.PeerUser(self_id)
+                )  # skip maybe_async
+                if isinstance(self_user, types.InputPeerUser):
+                    self._mb_entity_cache.set_self_user(
+                        self_id, None, self_user.access_hash
+                    )
         except ValueError:
             pass
 
@@ -630,18 +640,25 @@ class TelegramBaseClient(abc.ABC):
             for state in cs:
                 try:
                     entity = self.session.get_input_entity(
-                        state.channel_id
+                        types.PeerChannel(state.channel_id)
                     )  # skip maybe_async
                 except ValueError:
-                    self._log[__name__].warning(
-                        "No access_hash in cache for channel %s, will not catch up",
-                        state.channel_id,
-                    )
-                else:
+                    entity = None
+
+                if (
+                    isinstance(entity, (types.InputPeerChannel, types.InputChannel))
+                    and entity.channel_id == state.channel_id
+                    and getattr(entity, "access_hash", None)
+                ):
                     self._mb_entity_cache.put(
                         Entity(
                             EntityType.CHANNEL, entity.channel_id, entity.access_hash
                         )
+                    )
+                else:
+                    self._log[__name__].warning(
+                        "No access_hash in cache for channel %s, will not catch up",
+                        state.channel_id,
                     )
 
         self._init_request.query = functions.help.GetConfigRequest()
@@ -733,11 +750,12 @@ class TelegramBaseClient(abc.ABC):
             - on a call `await client.connect()` (after complete disconnect)
             - on auto-reconnect attempt (e.g, after previous connection was lost)
         """
-        init_proxy = (
-            None
-            if not issubclass(self._connection, TcpMTProxy)
-            else types.InputClientProxy(*self._connection.address_info(proxy))
-        )
+        if issubclass(self._connection, TcpMTProxy):
+            proxy_host, proxy_port = self._connection.address_info(proxy)
+            self._connection.normalize_secret(proxy[2])
+            init_proxy = types.InputClientProxy(proxy_host, proxy_port)
+        else:
+            init_proxy = None
 
         self._init_request.proxy = init_proxy
         self._proxy = proxy
@@ -750,8 +768,7 @@ class TelegramBaseClient(abc.ABC):
         connection = getattr(self._sender, "_connection", None)
         if connection:
             if isinstance(connection, TcpMTProxy):
-                connection._ip = proxy[0]
-                connection._port = proxy[1]
+                connection._update_proxy(proxy)
             else:
                 connection._proxy = proxy
 

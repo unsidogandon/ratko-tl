@@ -348,31 +348,63 @@ class TcpMTProxy(ObfuscatedConnection):
             proxy_host, proxy_port, dc_id, loggers=loggers, local_addr=local_addr
         )
 
-    async def _connect(self, timeout=None, ssl=None):
-        if self._fake_tls:
-            await self._connect_fake_tls(timeout=timeout, ssl=ssl)
-        else:
-            await super()._connect(timeout=timeout, ssl=ssl)
+    def _update_proxy(self, proxy):
+        proxy_host, proxy_port = self.address_info(proxy)
+        parsed_secret = self.normalize_secret(proxy[2])
+        self._ip = proxy_host
+        self._port = proxy_port
+        self._secret = parsed_secret.secret
+        self._fake_tls = (
+            MTProxyFakeTLS(parsed_secret.secret, parsed_secret.fake_tls_domain)
+            if parsed_secret.fake_tls_domain
+            else None
+        )
 
-        # Wait for EOF for 2 seconds (or if _wait_for_data's definition
-        # is missing or different, just sleep for 2 seconds). This way
-        # we give the proxy a chance to close the connection if the current
-        # codec (which the proxy detects with the data we sent) cannot
-        # be used for this proxy. This is a work around for #1134.
-        # TODO Sleeping for N seconds may not be the best solution
-        # TODO This fix could be welcome for HTTP proxies as well
+    async def _close_handshake_transport(self):
+        writer = self._writer
+        self._writer = None
+        self._reader = None
+        if writer is None:
+            return
         try:
-            await asyncio.wait_for(self._reader._wait_for_data("proxy"), 2)
-        except asyncio.TimeoutError:
-            pass
+            writer.close()
         except Exception:
-            await asyncio.sleep(2)
+            pass
+        wait_closed = getattr(writer, "wait_closed", None)
+        if callable(wait_closed):
+            try:
+                await asyncio.wait_for(wait_closed(), timeout=5)
+            except Exception:
+                pass
 
-        if self._reader.at_eof():
-            await self.disconnect()
-            raise ConnectionError(
-                "Proxy closed the connection after sending initial payload"
-            )
+    async def _connect(self, timeout=None, ssl=None):
+        try:
+            if self._fake_tls:
+                await self._connect_fake_tls(timeout=timeout, ssl=ssl)
+            else:
+                await super()._connect(timeout=timeout, ssl=ssl)
+
+            # Wait for EOF for 2 seconds (or if _wait_for_data's definition
+            # is missing or different, just sleep for 2 seconds). This way
+            # we give the proxy a chance to close the connection if the current
+            # codec (which the proxy detects with the data we sent) cannot
+            # be used for this proxy. This is a work around for #1134.
+            # TODO Sleeping for N seconds may not be the best solution
+            # TODO This fix could be welcome for HTTP proxies as well
+            try:
+                await asyncio.wait_for(self._reader._wait_for_data("proxy"), 2)
+            except asyncio.TimeoutError:
+                pass
+            except Exception:
+                await asyncio.sleep(2)
+
+            if self._reader.at_eof():
+                raise ConnectionError(
+                    "Proxy closed the connection after sending initial payload"
+                )
+        except BaseException:
+            await self._close_handshake_transport()
+            raise
 
     async def _connect_fake_tls(self, timeout=None, ssl=None):
         if self._local_addr is not None:
@@ -400,21 +432,27 @@ class TcpMTProxy(ObfuscatedConnection):
                 sock = self._wrap_socket_ssl(sock)
             self._reader, self._writer = await asyncio.open_connection(sock=sock)
 
-        self._writer.write(self._fake_tls.build_client_hello())
-        await self._writer.drain()
+        try:
+            self._writer.write(self._fake_tls.build_client_hello())
+            await self._writer.drain()
 
-        fake_tls_reader = FakeTLSStreamReader(self._reader)
-        server_hello = await asyncio.wait_for(
-            fake_tls_reader.read_server_hello(), timeout=timeout
-        )
-        if not self._fake_tls.verify_server_hello(server_hello):
-            raise ConnectionError("Fake-TLS MTProxy server hello verification failed")
+            fake_tls_reader = FakeTLSStreamReader(self._reader)
+            server_hello = await asyncio.wait_for(
+                fake_tls_reader.read_server_hello(), timeout=timeout
+            )
+            if not self._fake_tls.verify_server_hello(server_hello):
+                raise ConnectionError(
+                    "Fake-TLS MTProxy server hello verification failed"
+                )
 
-        self._reader = fake_tls_reader
-        self._writer = FakeTLSStreamWriter(self._writer)
-        self._codec = self.packet_codec(self)
-        self._init_conn()
-        await self._writer.drain()
+            self._reader = fake_tls_reader
+            self._writer = FakeTLSStreamWriter(self._writer)
+            self._codec = self.packet_codec(self)
+            self._init_conn()
+            await self._writer.drain()
+        except BaseException:
+            await self._close_handshake_transport()
+            raise
 
     @staticmethod
     def address_info(proxy_info):

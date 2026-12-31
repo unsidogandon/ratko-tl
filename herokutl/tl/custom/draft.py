@@ -57,12 +57,21 @@ class Draft:
         Input version of the entity.
         """
         if not self._input_entity:
-            try:
-                self._input_entity = self._client._mb_entity_cache.get(
+            if isinstance(self._peer, types.PeerChat):
+                self._input_entity = types.InputPeerChat(
                     get_peer_id(self._peer, add_mark=False)
-                )._as_input_peer()
-            except AttributeError:
-                pass
+                )
+            elif self._peer is not None:
+                try:
+                    cached = self._client._mb_entity_cache.get(
+                        get_peer_id(self._peer, add_mark=False),
+                        type(self._peer),
+                    )
+                    self._input_entity = (
+                        cached._as_input_peer() if cached is not None else None
+                    )
+                except AttributeError:
+                    pass
 
         return self._input_entity
 

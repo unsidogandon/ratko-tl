@@ -647,10 +647,45 @@ def _get_entity_pair(entity_id, entities, cache, get_input_peer=get_input_peer):
         return None, None
 
     entity = entities.get(entity_id)
-    try:
-        input_entity = cache.get(resolve_id(entity_id)[0])._as_input_peer()
-    except AttributeError:
-        # AttributeError is unlikely, so another TypeError won't hurt
+    bare_id, peer_cls = resolve_id(entity_id)
+    if peer_cls is types.PeerChat:
+        input_entity = None
+        if entity is not None:
+            try:
+                input_entity = get_input_peer(entity)
+            except TypeError:
+                input_entity = None
+        if input_entity is None:
+            input_entity = types.InputPeerChat(bare_id)
+        return entity, input_entity
+
+    expected_input_type = (
+        types.InputPeerUser
+        if peer_cls is types.PeerUser
+        else types.InputPeerChannel
+    )
+    input_entity = None
+    if cache is not None:
+        cached = None
+        try:
+            cached = cache.get(bare_id, peer_cls)
+        except TypeError:
+            try:
+                cached = cache.get(bare_id)
+            except AttributeError:
+                cached = None
+        except AttributeError:
+            cached = None
+
+        if cached is not None:
+            try:
+                candidate = cached._as_input_peer()
+            except AttributeError:
+                candidate = None
+            if isinstance(candidate, expected_input_type):
+                input_entity = candidate
+
+    if input_entity is None:
         try:
             input_entity = get_input_peer(entity)
         except TypeError:

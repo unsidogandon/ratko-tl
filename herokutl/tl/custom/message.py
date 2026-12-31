@@ -1281,7 +1281,8 @@ class Message(ChatGetter, SenderGetter, TLObject):
                     else:
                         try:
                             return self._client._mb_entity_cache.get(
-                                utils.resolve_id(self.via_bot_id)[0]
+                                utils.resolve_id(self.via_bot_id)[0],
+                                types.PeerUser,
                             )._as_input_peer()
                         except AttributeError:
                             raise ValueError("No input sender") from None

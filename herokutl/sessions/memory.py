@@ -42,6 +42,7 @@ class MemorySession(Session):
 
         self._files = {}
         self._entities = set()
+        self._entity_rows_by_id = {}
         self._entities_by_id = {}
         self._entities_by_username = {}
         self._entities_by_phone = {}
@@ -166,6 +167,7 @@ class MemorySession(Session):
         return rows
 
     def _rebuild_entity_indices(self):
+        rows_by_id = {}
         by_id = {}
         by_username = {}
         by_phone = {}
@@ -173,6 +175,7 @@ class MemorySession(Session):
         for row in self._entities:
             eid, ehash, username, phone, name = row
             pair = (eid, ehash)
+            rows_by_id[eid] = row
             by_id[eid] = pair
             if username is not None:
                 by_username[username] = pair
@@ -180,6 +183,7 @@ class MemorySession(Session):
                 by_phone[phone] = pair
             if name is not None:
                 by_name[name] = pair
+        self._entity_rows_by_id = rows_by_id
         self._entities_by_id = by_id
         self._entities_by_username = by_username
         self._entities_by_phone = by_phone
@@ -200,13 +204,45 @@ class MemorySession(Session):
             return
         self._ensure_entity_indices()
         entities = self._entities
+        rows_by_id = self._entity_rows_by_id
         by_id = self._entities_by_id
         by_username = self._entities_by_username
         by_phone = self._entities_by_phone
         by_name = self._entities_by_name
         for row in rows:
-            entities.add(row)
             eid, ehash, username, phone, name = row
+            old_row = rows_by_id.get(eid)
+            if old_row == row:
+                continue
+            rows_by_id[eid] = row
+            if old_row is not None:
+                entities.discard(old_row)
+                _, _, old_username, old_phone, old_name = old_row
+                if old_username is not None and old_username != username:
+                    cur = by_username.get(old_username)
+                    if cur is not None and cur[0] == eid:
+                        del by_username[old_username]
+                        for other in rows_by_id.values():
+                            if other[2] == old_username:
+                                by_username[old_username] = (other[0], other[1])
+                                break
+                if old_phone is not None and old_phone != phone:
+                    cur = by_phone.get(old_phone)
+                    if cur is not None and cur[0] == eid:
+                        del by_phone[old_phone]
+                        for other in rows_by_id.values():
+                            if other[3] == old_phone:
+                                by_phone[old_phone] = (other[0], other[1])
+                                break
+                if old_name is not None and old_name != name:
+                    cur = by_name.get(old_name)
+                    if cur is not None and cur[0] == eid:
+                        del by_name[old_name]
+                        for other in rows_by_id.values():
+                            if other[4] == old_name:
+                                by_name[old_name] = (other[0], other[1])
+                                break
+            entities.add(row)
             pair = (eid, ehash)
             by_id[eid] = pair
             if username is not None:

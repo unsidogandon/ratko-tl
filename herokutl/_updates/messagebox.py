@@ -1015,6 +1015,35 @@ class MessageBox:
     # region Getting and applying channel difference.
 
     # Return the request that needs to be made to get a channel's difference, if any.
+    @staticmethod
+    def _is_valid_channel_entity(entity, channel_id):
+        return (
+            isinstance(entity, Entity)
+            and entity.ty
+            in (
+                EntityType.CHANNEL,
+                EntityType.MEGAGROUP,
+                EntityType.GIGAGROUP,
+                EntityType.COMMUNITY,
+            )
+            and entity.id == channel_id
+            and isinstance(entity.hash, int)
+            and not isinstance(entity.hash, bool)
+            and entity.hash != 0
+        )
+
+    @classmethod
+    def _get_channel_entity(cls, chat_hashes, channel_id):
+        get_channel = getattr(chat_hashes, "get_channel", None)
+        if callable(get_channel):
+            entity = get_channel(channel_id)
+        else:
+            try:
+                entity = chat_hashes.get(channel_id, EntityType.CHANNEL)
+            except TypeError:
+                entity = chat_hashes.get(channel_id)
+        return entity if cls._is_valid_channel_entity(entity, channel_id) else None
+
     def get_channel_difference(
         self,
         chat_hashes,
@@ -1024,20 +1053,24 @@ class MessageBox:
         if not entry:
             return None
 
-        packed = chat_hashes.get(entry)
+        packed = self._get_channel_entity(chat_hashes, entry)
         if not packed and resolve_channel_hash is not None:
             try:
                 resolved = resolve_channel_hash(entry)
             except Exception:
                 resolved = None
-            if isinstance(resolved, Entity):
+            if self._is_valid_channel_entity(resolved, entry):
                 chat_hashes.put(resolved)
                 packed = resolved
-            elif isinstance(resolved, int) and not isinstance(resolved, bool) and resolved:
+            elif (
+                isinstance(resolved, int)
+                and not isinstance(resolved, bool)
+                and resolved
+            ):
                 packed = Entity(EntityType.CHANNEL, entry, resolved)
                 chat_hashes.put(packed)
             else:
-                packed = chat_hashes.get(entry)
+                packed = self._get_channel_entity(chat_hashes, entry)
 
         if not packed:
             # Cannot get channel difference as we're missing its hash

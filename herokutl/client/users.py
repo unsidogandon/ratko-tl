@@ -5,6 +5,7 @@ import time
 import typing
 
 from .. import errors, helpers, utils, hints
+from .._updates.session import EntityType
 from ..errors import MultiError, RPCError
 from ..helpers import retry_range
 from ..tl import TLRequest, types, functions
@@ -149,6 +150,33 @@ def _record_flood_wait(flood_waited_requests, request, seconds, now=None):
         flood_waited_requests.pop(oldest_key, None)
 
 
+def _get_cached_input_peer(cache, bare_id, entity_type=None):
+    if cache is None:
+        return None
+    try:
+        if entity_type is None:
+            cached = cache.get(bare_id)
+        else:
+            try:
+                cached = cache.get(bare_id, entity_type)
+            except TypeError:
+                cached = cache.get(bare_id)
+        if cached is None:
+            return None
+        input_peer = cached._as_input_peer()
+    except AttributeError:
+        return None
+    if entity_type is EntityType.USER and not isinstance(
+        input_peer, types.InputPeerUser
+    ):
+        return None
+    if entity_type is EntityType.CHANNEL and not isinstance(
+        input_peer, types.InputPeerChannel
+    ):
+        return None
+    return input_peer
+
+
 class UserMethods:
     async def __call__(
         self: "TelegramClient", request, ordered=False, flood_sleep_threshold=None
@@ -209,39 +237,35 @@ class UserMethods:
                     # This should only run once as requests should be a list of 1 item
                     request = functions.InvokeWithoutUpdatesRequest(r)
 
-        request_index = 0
         last_error = None
         self._last_request = time.time()
 
         for attempt in retry_range(self._request_retries):
+            request_index = 0
             try:
                 future = sender.send(request, ordered=ordered)
                 if isinstance(future, list):
                     results = []
                     exceptions = []
-                    for f in future:
+                    for req_idx, (req, f) in enumerate(zip(requests, future)):
+                        request_index = req_idx
                         try:
                             result = await f
                         except RPCError as e:
                             exceptions.append(e)
                             results.append(None)
                             continue
-                        result = _sanitize_get_self_user_result(
-                            requests[request_index], result
-                        )
+                        result = _sanitize_get_self_user_result(req, result)
                         self.session.process_entities(result)  # skip maybe_async
                         exceptions.append(None)
                         results.append(result)
-                        request_index += 1
                     if any(x is not None for x in exceptions):
                         raise MultiError(exceptions, results, requests)
                     else:
                         return results
                 else:
                     result = await future
-                    result = _sanitize_get_self_user_result(
-                        requests[request_index], result
-                    )
+                    result = _sanitize_get_self_user_result(requests[0], result)
                     self.session.process_entities(result)  # skip maybe_async
                     return result
             except (
@@ -328,17 +352,27 @@ class UserMethods:
                 print(me.username)
         """
         if input_peer and self._mb_entity_cache.self_id:
-            return self._mb_entity_cache.get(
-                self._mb_entity_cache.self_id
-            )._as_input_peer()
+            cached = _get_cached_input_peer(
+                self._mb_entity_cache,
+                self._mb_entity_cache.self_id,
+                EntityType.USER,
+            )
+            if cached is not None:
+                return cached
 
         try:
             me = (await self(functions.users.GetUsersRequest([types.InputUserSelf()])))[
                 0
             ]
 
-            if not self._mb_entity_cache.self_id:
-                self._mb_entity_cache.set_self_user(me.id, me.bot, me.access_hash)
+            if (
+                not self._mb_entity_cache.self_id
+                or self._mb_entity_cache.self_bot is None
+                or self._mb_entity_cache.get(me.id, EntityType.USER) is None
+            ):
+                self._mb_entity_cache.set_self_user(
+                    me.id, bool(me.bot), me.access_hash
+                )
 
             try:
                 if not input_peer and hasattr(me, "phone"):
@@ -372,7 +406,7 @@ class UserMethods:
                     print('Hello')
         """
         if self._mb_entity_cache.self_bot is None:
-            await self.get_me(input_peer=True)
+            await self.get_me(input_peer=False)
 
         return self._mb_entity_cache.self_bot
 
@@ -608,14 +642,40 @@ class UserMethods:
             pass
 
         # Next in priority is having a peer (or its ID) cached in-memory
-        try:
-            # 0x2d45687 == crc32(b'Peer')
-            if isinstance(peer, int) or peer.SUBCLASS_OF_ID == 0x2D45687:
-                return self._mb_entity_cache.get(
-                    utils.get_peer_id(peer, add_mark=False)
-                )._as_input_peer()
-        except AttributeError:
-            pass
+        is_positive_bare_int = False
+        if isinstance(peer, types.PeerChat):
+            return types.InputPeerChat(utils.get_peer_id(peer, add_mark=False))
+        elif isinstance(peer, types.PeerUser):
+            cached = _get_cached_input_peer(
+                self._mb_entity_cache, peer.user_id, EntityType.USER
+            )
+            if cached is not None:
+                return cached
+        elif isinstance(peer, types.PeerChannel):
+            cached = _get_cached_input_peer(
+                self._mb_entity_cache,
+                utils.get_peer_id(peer, add_mark=False),
+                EntityType.CHANNEL,
+            )
+            if cached is not None:
+                return cached
+        elif isinstance(peer, int) and not isinstance(peer, bool):
+            if peer < 0:
+                bare_id, peer_cls = utils.resolve_id(peer)
+                if peer_cls is types.PeerChat:
+                    return types.InputPeerChat(bare_id)
+                cached = _get_cached_input_peer(
+                    self._mb_entity_cache, bare_id, EntityType.CHANNEL
+                )
+                if cached is not None:
+                    return cached
+            elif peer > 0:
+                is_positive_bare_int = True
+                cached = _get_cached_input_peer(
+                    self._mb_entity_cache, peer, EntityType.USER
+                )
+                if cached is not None:
+                    return cached
 
         # Then come known strings that take precedence
         if peer in ("me", "self"):
@@ -626,6 +686,11 @@ class UserMethods:
             return self.session.get_input_entity(peer)  # skip maybe_async
         except ValueError:
             pass
+
+        if is_positive_bare_int:
+            cached = _get_cached_input_peer(self._mb_entity_cache, peer)
+            if cached is not None:
+                return cached
 
         # Only network left to try
         if isinstance(peer, str):

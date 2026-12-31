@@ -442,11 +442,16 @@ class ChatAction(EventBuilder):
 
                     # If missing, try from the entity cache
                     try:
-                        self._input_users.append(
-                            self._client._mb_entity_cache.get(
-                                utils.resolve_id(user_id)[0]
-                            )._as_input_peer()
-                        )
+                        bare_id, peer_cls = utils.resolve_id(user_id)
+                        if peer_cls is types.PeerChat:
+                            self._input_users.append(types.InputPeerChat(bare_id))
+                        else:
+                            self._input_users.append(
+                                self._client._mb_entity_cache.get(
+                                    bare_id,
+                                    peer_cls,
+                                )._as_input_peer()
+                            )
                         continue
                     except AttributeError:
                         pass

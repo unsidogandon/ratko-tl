@@ -179,6 +179,12 @@ class SQLiteSession(MemorySession):
     # Data from sessions should be kept as properties
     # not to fetch the database every time we need it
     def set_dc(self, dc_id, server_address, port):
+        prev_dc_id = self._dc_id
+        new_dc_id = dc_id or 0
+        same_dc = new_dc_id == prev_dc_id
+        if not same_dc:
+            self._tmp_auth_key = None
+
         super().set_dc(dc_id, server_address, port)
         self._update_session_table()
 
@@ -191,7 +197,7 @@ class SQLiteSession(MemorySession):
 
         if row and row[1]:
             self._tmp_auth_key = AuthKey(data=row[1])
-        else:
+        elif not same_dc or self.store_tmp_auth_key_on_disk:
             self._tmp_auth_key = None
 
     @MemorySession.auth_key.setter
@@ -416,7 +422,7 @@ class SQLiteSession(MemorySession):
             return self._execute("select id, hash from entities where id = ?", id)
         else:
             return self._execute(
-                "select id, hash from entities where id in (?,?,?)",
+                "select id, hash from entities where id in (?,?,?) order by id desc",
                 utils.get_peer_id(PeerUser(id)),
                 utils.get_peer_id(PeerChat(id)),
                 utils.get_peer_id(PeerChannel(id)),
