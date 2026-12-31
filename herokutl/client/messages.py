@@ -1229,48 +1229,63 @@ class MessageMethods:
             else:
                 raise TypeError("Cannot forward messages of type {}".format(type(m)))
 
-        sent = []
-        for _chat_id, chunk in itertools.groupby(messages, key=get_key):
-            chunk = list(chunk)
+        def _extract_marked_peer_id(peer):
+            if peer is None or isinstance(peer, bool):
+                return None
+            try:
+                return utils.get_peer_id(peer, add_mark=True)
+            except Exception:
+                return peer if isinstance(peer, int) else None
+
+        # Pre-validate all chunks and resolve source peers atomically before
+        # sending any ForwardMessagesRequest (mixed-chat batches must never
+        # partially send before raising on a restricted peer).
+        grouped_chunks = [list(chunk) for _chat_id, chunk in itertools.groupby(messages, key=get_key)]
+
+        if _extract_marked_peer_id(from_peer_id) in RESTRICT_IDS:
+            raise ValueError("Forwarding from this peer is forbidden")
+
+        for chunk in grouped_chunks:
+            if not isinstance(chunk[0], int):
+                for m in chunk:
+                    fwd = getattr(m, "fwd_from", None)
+                    candidates = (
+                        getattr(m, "peer_id", None),
+                        getattr(m, "from_id", None),
+                        getattr(m, "sender_id", None),
+                        getattr(m, "saved_peer_id", None),
+                        getattr(fwd, "from_id", None) if fwd is not None else None,
+                        getattr(fwd, "saved_from_peer", None)
+                        if fwd is not None
+                        else None,
+                        getattr(fwd, "saved_from_id", None)
+                        if fwd is not None
+                        else None,
+                    )
+                    for candidate in candidates:
+                        if _extract_marked_peer_id(candidate) in RESTRICT_IDS:
+                            raise ValueError("Forwarding from this peer is forbidden")
+
+        prepared_chunks = []
+        for chunk in grouped_chunks:
             if isinstance(chunk[0], int):
                 chat = from_peer
-                if from_peer_id is not None:
-                    try:
-                        orig_id, _ = utils.resolve_id(from_peer_id)
-                    except Exception:
-                        orig_id = from_peer_id
-                    if orig_id in RESTRICT_IDS:
-                        raise ValueError("Forwarding from this peer is forbidden")
+                if _extract_marked_peer_id(chat) in RESTRICT_IDS:
+                    raise ValueError("Forwarding from this peer is forbidden")
+                prepared_chunks.append((chat, chunk))
             else:
                 chat = from_peer or await self.get_input_entity(chunk[0].peer_id)
-                original_msgs = list(chunk)
-                chunk = [m.id for m in chunk]
+                if _extract_marked_peer_id(chat) in RESTRICT_IDS:
+                    raise ValueError("Forwarding from this peer is forbidden")
+                prepared_chunks.append((chat, [m.id for m in chunk]))
 
-                for m in original_msgs:
-                    try:
-                        fwd = getattr(m, "fwd_from", None)
-                        if fwd and getattr(fwd, "from_id", None):
-                            orig = fwd.from_id
-                        else:
-                            orig = getattr(m, "from_id", None)
-
-                        if orig is None:
-                            continue
-
-                        try:
-                            orig_id = utils.get_peer_id(orig, add_mark=False)
-                        except Exception:
-                            orig_id = orig if isinstance(orig, int) else None
-
-                        if orig_id in RESTRICT_IDS:
-                            raise ValueError(
-                                "Forwarding messages from this user is forbidden"
-                            )
-                    except ValueError:
-                        raise
-                    except Exception:
-                        continue
-
+        send_as_peer = (
+            await self.get_input_entity(send_as)
+            if send_as and prepared_chunks
+            else None
+        )
+        sent = []
+        for chat, chunk in prepared_chunks:
             req = functions.messages.ForwardMessagesRequest(
                 from_peer=chat,
                 id=chunk,
@@ -1284,7 +1299,7 @@ class MessageMethods:
                 with_my_score=with_my_score,
                 schedule_date=schedule,
                 schedule_repeat_period=schedule_repeat_period,
-                send_as=await self.get_input_entity(send_as) if send_as else None,
+                send_as=send_as_peer,
                 quick_reply_shortcut=quick_reply_shortcut,
                 effect=message_effect_id,
                 video_timestamp=video_timestamp,

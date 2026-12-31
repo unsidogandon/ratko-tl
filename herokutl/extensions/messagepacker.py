@@ -17,6 +17,18 @@ _packer_security_logger = logging.getLogger(__name__)
 _NO_COMPRESS_REQUESTS = (SaveFilePartRequest, SaveBigFilePartRequest)
 
 
+def _unwrap_request(request):
+    req = request
+    for _ in range(16):
+        if not isinstance(req, TLRequest):
+            break
+        inner = getattr(req, "query", None)
+        if not isinstance(inner, TLRequest):
+            break
+        req = inner
+    return req
+
+
 class MessagePacker:
     """
     This class packs `RequestState` as outgoing `TLMessages`.
@@ -85,7 +97,9 @@ class MessagePacker:
                     state.data,
                     isinstance(state.request, TLRequest),
                     after_id=state.after.msg_id if state.after else None,
-                    compress=not isinstance(state.request, _NO_COMPRESS_REQUESTS),
+                    compress=not isinstance(
+                        _unwrap_request(state.request), _NO_COMPRESS_REQUESTS
+                    ),
                 )
                 batch.append(state)
                 self._log.debug(
