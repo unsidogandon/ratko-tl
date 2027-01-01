@@ -6,6 +6,7 @@ from .messagebutton import MessageButton
 from .forward import Forward
 from .file import File
 from .. import TLObject, types, functions, alltlobjects
+from ..tlobject import _message_constructor_id, _redact_restricted_message
 from ... import utils, errors
 
 
@@ -315,7 +316,8 @@ class Message(ChatGetter, SenderGetter, TLObject):
         self._reply_to_chat = None
         self._reply_to_sender = None
 
-        TLObject.__init__(self)
+        if self.CONSTRUCTOR_ID == _message_constructor_id():
+            _redact_restricted_message(self)
 
     def _finish_init(self, client, entities, input_chat):
         """

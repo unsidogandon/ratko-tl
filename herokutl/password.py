@@ -1,9 +1,23 @@
 import hashlib
 import os
 from functools import lru_cache
-from rsa.prime import miller_rabin_primality_testing
 
 from .tl import types
+
+
+def _get_miller_rabin():
+    fn = globals().get("miller_rabin_primality_testing")
+    if fn is None:
+        from rsa.prime import miller_rabin_primality_testing as fn
+
+        globals()["miller_rabin_primality_testing"] = fn
+    return fn
+
+
+def __getattr__(name):
+    if name == "miller_rabin_primality_testing":
+        return _get_miller_rabin()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def check_prime_and_good_check(prime: int, g: int):
@@ -35,11 +49,12 @@ def check_prime_and_good_check(prime: int, g: int):
     else:
         raise ValueError("bad g {}".format(g))
 
-    if not prime & 1 or not miller_rabin_primality_testing(prime, 32):
+    miller_rabin = _get_miller_rabin()
+    if not prime & 1 or not miller_rabin(prime, 32):
         raise ValueError('given "prime" is not prime')
 
     prime_sub1_div2 = (prime - 1) // 2
-    if not prime_sub1_div2 & 1 or not miller_rabin_primality_testing(prime_sub1_div2, 32):
+    if not prime_sub1_div2 & 1 or not miller_rabin(prime_sub1_div2, 32):
         raise ValueError("(prime - 1) // 2 is not prime")
 
     # Else it's good

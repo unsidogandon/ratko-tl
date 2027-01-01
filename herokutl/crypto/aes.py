@@ -7,9 +7,7 @@ the Python implementation will be used.
 """
 
 import os
-import pyaes
 import logging
-from . import libssl
 
 __log__ = logging.getLogger(__name__)
 
@@ -20,13 +18,43 @@ try:
     __log__.info("cryptg detected, it will be used for encryption")
 except ImportError:
     cryptg = None
+    from . import libssl
+
     if libssl.encrypt_ige and libssl.decrypt_ige:
         __log__.info("libssl detected, it will be used for encryption")
     else:
+        import pyaes
+
         __log__.info(
             "cryptg module not installed and libssl not found, "
             "falling back to (slower) Python encryption"
         )
+
+
+def _get_libssl():
+    mod = globals().get("libssl")
+    if mod is None:
+        from . import libssl as mod
+
+        globals()["libssl"] = mod
+    return mod
+
+
+def _get_pyaes():
+    mod = globals().get("pyaes")
+    if mod is None:
+        import pyaes as mod
+
+        globals()["pyaes"] = mod
+    return mod
+
+
+def __getattr__(name):
+    if name == "libssl":
+        return _get_libssl()
+    if name == "pyaes":
+        return _get_pyaes()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class AES:
@@ -43,13 +71,14 @@ class AES:
         """
         if cryptg:
             return cryptg.decrypt_ige(cipher_text, key, iv)
-        if libssl.decrypt_ige:
-            return libssl.decrypt_ige(cipher_text, key, iv)
+        libssl_mod = _get_libssl()
+        if libssl_mod.decrypt_ige:
+            return libssl_mod.decrypt_ige(cipher_text, key, iv)
 
         iv1 = iv[: len(iv) // 2]
         iv2 = iv[len(iv) // 2 :]
 
-        aes = pyaes.AES(key)
+        aes = _get_pyaes().AES(key)
 
         plain_text = []
         blocks_count = len(cipher_text) // 16
@@ -83,13 +112,14 @@ class AES:
 
         if cryptg:
             return cryptg.encrypt_ige(plain_text, key, iv)
-        if libssl.encrypt_ige:
-            return libssl.encrypt_ige(plain_text, key, iv)
+        libssl_mod = _get_libssl()
+        if libssl_mod.encrypt_ige:
+            return libssl_mod.encrypt_ige(plain_text, key, iv)
 
         iv1 = iv[: len(iv) // 2]
         iv2 = iv[len(iv) // 2 :]
 
-        aes = pyaes.AES(key)
+        aes = _get_pyaes().AES(key)
 
         cipher_text = []
         blocks_count = len(plain_text) // 16

@@ -80,8 +80,11 @@ def next_updates_deadline():
     return get_running_loop().time() + NO_UPDATES_TIMEOUT
 
 
+_EPOCH = datetime.datetime(*time.gmtime(0)[:6]).replace(tzinfo=datetime.timezone.utc)
+
+
 def epoch():
-    return datetime.datetime(*time.gmtime(0)[:6]).replace(tzinfo=datetime.timezone.utc)
+    return _EPOCH
 
 
 class GapError(ValueError):
@@ -222,7 +225,7 @@ class MessageBox:
         if self.map and self.next_deadline not in self.map:
             self._recompute_next_deadline()
 
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace("MessageBox initialized")
 
     def _recompute_next_deadline(self):
@@ -282,9 +285,11 @@ class MessageBox:
 
     def _trace(self, msg, *args, **kwargs):
         # Calls to trace can't really be removed beforehand without some dark magic.
-        # So every call to trace is prefixed with `if __debug__`` instead, to remove
-        # it when using `python -O`. Probably unnecessary, but it's nice to avoid
-        # paying the cost for something that is not used.
+        # So every call to trace is prefixed with `if __debug__` and gated on
+        # `isEnabledFor(LOG_LEVEL_TRACE)` to avoid formatting/logging overhead
+        # when trace logging is disabled.
+        if not self._log.isEnabledFor(LOG_LEVEL_TRACE):
+            return
         self._log.log(
             LOG_LEVEL_TRACE,
             "Current MessageBox state: seq = %r, date = %s, map = %r",
@@ -300,7 +305,7 @@ class MessageBox:
         """
         Create a [`MessageBox`] from a previously known update state.
         """
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace(
                 "Loading MessageBox with session_state = %r, channel_states = %r",
                 session_state,
@@ -401,7 +406,7 @@ class MessageBox:
                 self._recompute_next_deadline()
 
             if self.getting_diff_for:
-                if __debug__:
+                if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                     self._trace(
                         "Deadlines met, now getting diff for %r", self.getting_diff_for
                     )
@@ -458,7 +463,7 @@ class MessageBox:
     # Should be called right after login if [`MessageBox::new`] was used, otherwise undesirable
     # updates will be fetched.
     def set_state(self, state, reset=True):
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace("Setting state %s", state)
 
         deadline = next_updates_deadline()
@@ -488,7 +493,7 @@ class MessageBox:
     #
     # The update state will only be updated if no entry was known previously.
     def try_set_channel_state(self, id, pts):
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace("Trying to set channel state for %r: %r", id, pts)
 
         if id not in self.map:
@@ -511,7 +516,7 @@ class MessageBox:
                     "Should not have a possible_gap for an entry not in the state map"
                 )
 
-            if __debug__:
+            if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                 self._trace(
                     "Should get difference for %r because %s but cannot due to missing hash",
                     entry,
@@ -529,7 +534,7 @@ class MessageBox:
             )
             return
 
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace("Marking %r as needing difference because %s", entry, reason)
         self.getting_diff_for.add(entry)
         self.possible_gaps.pop(entry, None)
@@ -587,7 +592,7 @@ class MessageBox:
         users = getattr(updates, "users", None) or []
         chats = getattr(updates, "chats", None) or []
 
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace(
                 "Processing updates with seq = %r, seq_start = %r, date = %s: %s",
                 seq,
@@ -618,7 +623,7 @@ class MessageBox:
         if seq_start != NO_SEQ:
             if self.seq + 1 > seq_start:
                 # Skipping updates that were already handled
-                if __debug__:
+                if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                     self._trace(
                         "Skipping updates as they should have already been handled"
                     )
@@ -651,7 +656,7 @@ class MessageBox:
         self.reset_deadlines(reset_deadlines, next_updates_deadline())
 
         if self.possible_gaps:
-            if __debug__:
+            if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                 self._trace(
                     "Trying to re-apply %r possible gaps", len(self.possible_gaps)
                 )
@@ -668,7 +673,7 @@ class MessageBox:
                     update = self.apply_pts_info(update, reset_deadlines=None)
                     if update:
                         result.append(update)
-                        if __debug__:
+                        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                             self._trace(
                                 "Resolved gap with %r: %s",
                                 PtsInfo.from_update(update),
@@ -685,7 +690,7 @@ class MessageBox:
         if result and not self.possible_gaps:
             # > If the updates were applied, local *Updates* state must be updated
             # > with `seq` (unless it's 0) and `date` from the constructor.
-            if __debug__:
+            if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                 self._trace("Updating seq as all updates were applied")
             if date != epoch():
                 self.date = date
@@ -713,7 +718,7 @@ class MessageBox:
         pts = PtsInfo.from_update(update)
         if not pts:
             # No pts means that the update can be applied in any order.
-            if __debug__:
+            if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                 self._trace(
                     "No pts in update, so it can be applied in any order: %s", update
                 )
@@ -722,7 +727,7 @@ class MessageBox:
         if pts.entry in self.getting_diff_for:
             # Note: early returning here also prevents gap from being inserted (which they should
             # not be while getting difference).
-            if __debug__:
+            if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                 self._trace(
                     "Skipping update with %r as its difference is being fetched", pts
                 )
@@ -732,7 +737,7 @@ class MessageBox:
             local_pts = self.map[pts.entry].pts
             if local_pts + pts.pts_count > pts.pts:
                 # Ignore
-                if __debug__:
+                if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                     self._trace(
                         "Skipping update since local pts %r > %r: %s",
                         local_pts,
@@ -743,7 +748,7 @@ class MessageBox:
             elif local_pts + pts.pts_count < pts.pts:
                 # Possible gap
                 if self._is_in_backoff(pts.entry):
-                    if __debug__:
+                    if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                         self._trace(
                             "Dropping gapped update with %r while entry is in diff backoff: %s",
                             pts,
@@ -751,7 +756,7 @@ class MessageBox:
                         )
                     return None
                 # TODO store chats too?
-                if __debug__:
+                if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                     self._trace(
                         "Possible gap since local pts %r < %r: %s",
                         local_pts,
@@ -768,7 +773,7 @@ class MessageBox:
                 return None
             else:
                 # Apply
-                if __debug__:
+                if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                     self._trace(
                         "Applying update pts since local pts %r = %r: %s",
                         local_pts,
@@ -843,7 +848,7 @@ class MessageBox:
                         else NO_SEQ
                     ),
                 )
-                if __debug__:
+                if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
                     self._trace("Requesting account difference %s", gd)
                 return gd
 
@@ -855,7 +860,7 @@ class MessageBox:
         diff,
         chat_hashes,
     ):
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace("Applying account difference %s", diff)
 
         finish = None
@@ -979,7 +984,7 @@ class MessageBox:
         return updates, diff.users, diff.chats
 
     def end_difference(self, retry_after: typing.Optional[float] = None):
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace("Ending account difference")
 
         account = ENTRY_ACCOUNT in self.getting_diff_for
@@ -1106,7 +1111,7 @@ class MessageBox:
                 else USER_CHANNEL_DIFF_LIMIT
             ),
         )
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace("Requesting channel difference %s", gd)
         return gd
 
@@ -1118,7 +1123,7 @@ class MessageBox:
         chat_hashes,
     ):
         entry = request.channel.channel_id
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace("Applying channel difference for %r: %s", entry, diff)
 
         self.possible_gaps.pop(entry, None)
@@ -1212,7 +1217,7 @@ class MessageBox:
         retry_after: typing.Optional[float] = None,
     ):
         entry = request.channel.channel_id
-        if __debug__:
+        if __debug__ and self._log.isEnabledFor(LOG_LEVEL_TRACE):
             self._trace("Ending channel difference for %r because %s", entry, reason)
 
         if reason == PrematureEndReason.TEMPORARY_SERVER_ISSUES:

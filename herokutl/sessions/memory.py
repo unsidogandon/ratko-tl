@@ -4,6 +4,9 @@ from .abstract import Session
 from .. import utils
 from ..tl import TLObject
 from ..tl.types import (
+    User,
+    Channel,
+    Chat,
     PeerUser,
     PeerChat,
     PeerChannel,
@@ -118,6 +121,46 @@ class MemorySession(Session):
         return id, hash, username, phone, name
 
     def _entity_to_row(self, e):
+        cls = type(e)
+        if cls is User:
+            p_hash = e.access_hash
+            if p_hash is None or e.min:
+                return
+            username = e.username
+            if username:
+                username = username.lower()
+            else:
+                username = None
+            first = e.first_name
+            last = e.last_name
+            if first and last:
+                name = f"{first} {last}"
+            else:
+                name = first or last or None
+            return self._entity_values_to_row(e.id, p_hash, username, e.phone, name)
+
+        if cls is Channel:
+            p_hash = e.access_hash
+            if p_hash is None or e.min:
+                return
+            eid = e.id
+            if not (0 < eid <= 9999999999):
+                eid = utils.resolve_id(eid)[0]
+            username = e.username
+            if username:
+                username = username.lower()
+            else:
+                username = None
+            return self._entity_values_to_row(
+                -(1000000000000 + eid), p_hash, username, None, e.title or None
+            )
+
+        if cls is Chat:
+            eid = e.id
+            if not (0 < eid <= 9999999999):
+                eid = utils.resolve_id(eid)[0]
+            return self._entity_values_to_row(-eid, 0, None, None, e.title or None)
+
         if not isinstance(e, TLObject):
             return
         try:
@@ -160,8 +203,9 @@ class MemorySession(Session):
                 entities.extend(tlo.users)
 
         rows = []  # Rows to add (id, hash, username, phone, name)
+        to_row = self._entity_to_row
         for e in entities:
-            row = self._entity_to_row(e)
+            row = to_row(e)
             if row:
                 rows.append(row)
         return rows

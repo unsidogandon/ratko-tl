@@ -1,8 +1,13 @@
-import mimetypes
 import os
 
 from ... import utils
 from ...tl import types
+
+
+def __getattr__(name):
+    if name == "mimetypes":
+        return utils._init_mimetypes()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class File:
@@ -55,7 +60,7 @@ class File:
         from the file name (if any) will be used.
         """
         return (
-            mimetypes.guess_extension(self.mime_type)
+            utils._init_mimetypes().guess_extension(self.mime_type)
             or os.path.splitext(self.name or "")[-1]
             or None
         )

@@ -12,6 +12,16 @@ from ..tl.core import core_objects
 
 _EPOCH_NAIVE = datetime(*time.gmtime(0)[:6])
 _EPOCH = _EPOCH_NAIVE.replace(tzinfo=timezone.utc)
+_UTC = timezone.utc
+_FROMTIMESTAMP = datetime.fromtimestamp
+
+_UNPACK_BYTE = struct.Struct("<B").unpack_from
+_UNPACK_INT = struct.Struct("<i").unpack_from
+_UNPACK_UINT = struct.Struct("<I").unpack_from
+_UNPACK_LONG = struct.Struct("<q").unpack_from
+_UNPACK_ULONG = struct.Struct("<Q").unpack_from
+_UNPACK_FLOAT = struct.Struct("<f").unpack_from
+_UNPACK_DOUBLE = struct.Struct("<d").unpack_from
 
 
 class BinaryReader:
@@ -30,34 +40,47 @@ class BinaryReader:
     # https://core.telegram.org/mtproto
     def read_byte(self):
         """Reads a single byte value."""
-        (value,) = struct.unpack_from("<B", self.stream, self.position)
-        self.position += 1
+        pos = self.position
+        stream = self.stream
+        if 0 <= pos < len(stream):
+            self.position = pos + 1
+            return stream[pos]
+        (value,) = _UNPACK_BYTE(stream, pos)
+        self.position = pos + 1
         return value
 
     def read_int(self, signed=True):
         """Reads an integer (4 bytes) value."""
-        fmt = "<i" if signed else "<I"
-        (value,) = struct.unpack_from(fmt, self.stream, self.position)
-        self.position += 4
+        pos = self.position
+        if signed:
+            (value,) = _UNPACK_INT(self.stream, pos)
+        else:
+            (value,) = _UNPACK_UINT(self.stream, pos)
+        self.position = pos + 4
         return value
 
     def read_long(self, signed=True):
         """Reads a long integer (8 bytes) value."""
-        fmt = "<q" if signed else "<Q"
-        (value,) = struct.unpack_from(fmt, self.stream, self.position)
-        self.position += 8
+        pos = self.position
+        if signed:
+            (value,) = _UNPACK_LONG(self.stream, pos)
+        else:
+            (value,) = _UNPACK_ULONG(self.stream, pos)
+        self.position = pos + 8
         return value
 
     def read_float(self):
         """Reads a real floating point (4 bytes) value."""
-        (value,) = struct.unpack_from("<f", self.stream, self.position)
-        self.position += 4
+        pos = self.position
+        (value,) = _UNPACK_FLOAT(self.stream, pos)
+        self.position = pos + 4
         return value
 
     def read_double(self):
         """Reads a real floating point (8 bytes) value."""
-        (value,) = struct.unpack_from("<d", self.stream, self.position)
-        self.position += 8
+        pos = self.position
+        (value,) = _UNPACK_DOUBLE(self.stream, pos)
+        self.position = pos + 8
         return value
 
     def read_large_int(self, bits, signed=True):
@@ -66,18 +89,21 @@ class BinaryReader:
 
     def read(self, length=-1):
         """Read the given amount of bytes, or -1 to read all remaining."""
+        pos = self.position
+        stream = self.stream
         if length >= 0:
-            result = self.stream[self.position : self.position + length]
-            self.position += length
-        else:
-            result = self.stream[self.position :]
-            self.position += len(result)
-        if (length >= 0) and (len(result) != length):
-            raise BufferError(
-                "No more data left to read (need {}, got {})".format(
-                    length, len(result)
+            end = pos + length
+            result = stream[pos:end]
+            self.position = end
+            if len(result) != length:
+                raise BufferError(
+                    "No more data left to read (need {}, got {})".format(
+                        length, len(result)
+                    )
                 )
-            )
+        else:
+            result = stream[pos:]
+            self.position = pos + len(result)
 
         self._last = result
         return result
@@ -95,6 +121,56 @@ class BinaryReader:
         Reads a Telegram-encoded byte array, without the need of
         specifying its length.
         """
+        stream = self.stream
+        pos = self.position
+        stream_len = len(stream)
+        if 0 <= pos < stream_len:
+            first_byte = stream[pos]
+            if first_byte < 254:
+                length = first_byte
+                start = pos + 1
+                padding = (length + 1) & 3
+            elif first_byte == 254:
+                if pos + 4 <= stream_len:
+                    length = (
+                        stream[pos + 1]
+                        | (stream[pos + 2] << 8)
+                        | (stream[pos + 3] << 16)
+                    )
+                    start = pos + 4
+                    padding = length & 3
+                else:
+                    self.position = pos + 1
+                    length = (
+                        self.read_byte()
+                        | (self.read_byte() << 8)
+                        | (self.read_byte() << 16)
+                    )
+                    start = self.position
+                    padding = length & 3
+            else:
+                self.position = pos + 1
+                raise BufferError("Invalid Telegram byte string length prefix")
+
+            end = start + length
+            pad_len = (4 - padding) if padding else 0
+            total_end = end + pad_len
+            if total_end <= stream_len:
+                data = stream[start:end]
+                self.position = total_end
+                return data
+            if end > stream_len:
+                got = max(0, stream_len - start)
+                self.position = end
+                raise BufferError(
+                    "No more data left to read (need {}, got {})".format(length, got)
+                )
+            got = stream_len - end
+            self.position = total_end
+            raise BufferError(
+                "No more data left to read (need {}, got {})".format(pad_len, got)
+            )
+
         first_byte = self.read_byte()
         if first_byte == 255:
             raise BufferError("Invalid Telegram byte string length prefix")
@@ -116,11 +192,16 @@ class BinaryReader:
 
     def tgread_string(self):
         """Reads a Telegram-encoded string."""
-        return str(self.tgread_bytes(), encoding="utf-8", errors="replace")
+        data = self.tgread_bytes()
+        if isinstance(data, bytes):
+            return data.decode("utf-8", "replace")
+        return str(data, encoding="utf-8", errors="replace")
 
     def tgread_bool(self):
         """Reads a Telegram boolean value."""
-        value = self.read_int(signed=False)
+        pos = self.position
+        (value,) = _UNPACK_UINT(self.stream, pos)
+        self.position = pos + 4
         if value == 0x997275B5:  # boolTrue
             return True
         elif value == 0xBC799737:  # boolFalse
@@ -132,32 +213,40 @@ class BinaryReader:
         """Reads and converts Unix time (used by Telegram)
         into a Python datetime object.
         """
-        value = self.read_int()
-        return _EPOCH + timedelta(seconds=value)
+        pos = self.position
+        (value,) = _UNPACK_INT(self.stream, pos)
+        self.position = pos + 4
+        try:
+            return _FROMTIMESTAMP(value, _UTC)
+        except (OverflowError, OSError, ValueError):
+            return _EPOCH + timedelta(seconds=value)
 
     def tgread_object(self):
         """Reads a Telegram object."""
-        constructor_id = self.read_int(signed=False)
-        clazz = tlobjects.get(constructor_id, None)
-        if clazz is None:
-            # The class was None, but there's still a
-            # chance of it being a manually parsed value like bool!
-            value = constructor_id
-            if value == 0x997275B5:  # boolTrue
-                return True
-            elif value == 0xBC799737:  # boolFalse
-                return False
-            elif value == 0x1CB5C415:  # Vector
-                return [self.tgread_object() for _ in range(self.read_int())]
+        pos = self.position
+        (constructor_id,) = _UNPACK_UINT(self.stream, pos)
+        self.position = pos + 4
+        clazz = tlobjects.get(constructor_id)
+        if clazz is not None:
+            return clazz.from_reader(self)
 
-            clazz = core_objects.get(constructor_id, None)
-            if clazz is None:
-                # If there was still no luck, give up
-                self.seek(-4)  # Go back
-                pos = self.tell_position()
-                error = TypeNotFoundError(constructor_id, self.read())
-                self.set_position(pos)
-                raise error
+        # The class was None, but there's still a
+        # chance of it being a manually parsed value like bool!
+        if constructor_id == 0x997275B5:  # boolTrue
+            return True
+        elif constructor_id == 0xBC799737:  # boolFalse
+            return False
+        elif constructor_id == 0x1CB5C415:  # Vector
+            return [self.tgread_object() for _ in range(self.read_int())]
+
+        clazz = core_objects.get(constructor_id)
+        if clazz is None:
+            # If there was still no luck, give up
+            self.seek(-4)  # Go back
+            pos = self.tell_position()
+            error = TypeNotFoundError(constructor_id, self.read())
+            self.set_position(pos)
+            raise error
 
         return clazz.from_reader(self)
 

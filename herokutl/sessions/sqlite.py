@@ -59,6 +59,8 @@ class SQLiteSession(MemorySession):
                 c.execute("insert into version values (?)", (CURRENT_VERSION,))
                 self.save()
 
+            self._ensure_entity_indexes(c)
+
             # These values will be saved
             c.execute("select * from sessions")
             tuple_ = c.fetchone()
@@ -112,6 +114,7 @@ class SQLiteSession(MemorySession):
                     seq integer
                 )""",
             )
+            self._ensure_entity_indexes(c)
             c.execute("insert into version values (?)", (CURRENT_VERSION,))
             self._update_session_table()
             c.close()
@@ -175,6 +178,24 @@ class SQLiteSession(MemorySession):
     def _create_table(c, *definitions):
         for definition in definitions:
             c.execute("create table {}".format(definition))
+
+    @staticmethod
+    def _ensure_entity_indexes(c):
+        try:
+            c.execute(
+                "create index if not exists idx_entities_username "
+                "on entities(username) where username is not null"
+            )
+            c.execute(
+                "create index if not exists idx_entities_phone "
+                "on entities(phone) where phone is not null"
+            )
+            c.execute(
+                "create index if not exists idx_entities_name "
+                "on entities(name) where name is not null"
+            )
+        except sqlite3.OperationalError:
+            pass
 
     # Data from sessions should be kept as properties
     # not to fetch the database every time we need it
@@ -311,6 +332,14 @@ class SQLiteSession(MemorySession):
                     finally:
                         os.close(fd)
             self._conn = sqlite3.connect(self.filename, check_same_thread=False)
+            pragma_cur = self._conn.cursor()
+            try:
+                pragma_cur.execute("PRAGMA journal_mode=WAL")
+                pragma_cur.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                pragma_cur.close()
         return self._conn.cursor()
 
     def _execute(self, stmt, *values):
@@ -329,6 +358,10 @@ class SQLiteSession(MemorySession):
         if self.filename != ":memory:":
             if self._conn is not None:
                 self._conn.commit()
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
                 self._conn.close()
                 self._conn = None
 
@@ -338,6 +371,11 @@ class SQLiteSession(MemorySession):
             return True
         try:
             os.remove(self.filename)
+            for suffix in ("-wal", "-shm"):
+                try:
+                    os.remove(self.filename + suffix)
+                except FileNotFoundError:
+                    pass
             return True
         except OSError:
             return False

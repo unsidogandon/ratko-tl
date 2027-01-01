@@ -2,7 +2,20 @@
 This module holds the AESModeCTR wrapper class.
 """
 
-import pyaes
+
+def _get_pyaes():
+    mod = globals().get("pyaes")
+    if mod is None:
+        import pyaes as mod
+
+        globals()["pyaes"] = mod
+    return mod
+
+
+def __getattr__(name):
+    if name == "pyaes":
+        return _get_pyaes()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class AESModeCTR:
@@ -19,7 +32,7 @@ class AESModeCTR:
         """
         # TODO Use libssl if available
         assert isinstance(key, bytes)
-        self._aes = pyaes.AESModeOfOperationCTR(key)
+        self._aes = _get_pyaes().AESModeOfOperationCTR(key)
 
         assert isinstance(iv, bytes)
         assert len(iv) == 16

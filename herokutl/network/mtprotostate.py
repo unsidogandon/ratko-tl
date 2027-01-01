@@ -22,6 +22,11 @@ MSG_TOO_OLD_DELTA = 300
 # Something must be wrong if we ignore too many messages at the same time
 MAX_CONSECUTIVE_IGNORED = 10
 
+_PACK_QQ = struct.Struct("<qq").pack
+_PACK_Q = struct.Struct("<Q").pack
+_PACK_QII = struct.Struct("<qii").pack
+_UNPACK_Q = struct.Struct("<Q").unpack_from
+
 
 class _OpaqueRequest(TLRequest):
     """
@@ -125,7 +130,7 @@ class MTProtoState:
                 compress=compress,
             )
 
-        buffer.write(struct.pack("<qii", msg_id, seq_no, len(body)))
+        buffer.write(_PACK_QII(msg_id, seq_no, len(body)))
         buffer.write(body)
         return msg_id
 
@@ -134,21 +139,23 @@ class MTProtoState:
         Encrypts the given message data using the current authorization key
         following MTProto 2.0 guidelines core.telegram.org/mtproto/description.
         """
-        data = struct.pack("<qq", self.salt, self.id) + data
+        header = _PACK_QQ(self.salt, self.id)
         padding = os.urandom(-(len(data) + 12) % 16 + 12)
+        plaintext = b"".join((header, data, padding))
 
         # Being substr(what, offset, length); x = 0 for client
         # "msg_key_large = SHA256(substr(auth_key, 88+x, 32) + pt + padding)"
-        msg_key_large = sha256(
-            self.auth_key.key[88 : 88 + 32] + data + padding
-        ).digest()
+        auth_key = self.auth_key.key
+        msg_key_hash = sha256(auth_key[88:120])
+        msg_key_hash.update(plaintext)
+        msg_key_large = msg_key_hash.digest()
 
         # "msg_key = substr (msg_key_large, 8, 16)"
         msg_key = msg_key_large[8:24]
-        aes_key, aes_iv = self._calc_key(self.auth_key.key, msg_key, True)
+        aes_key, aes_iv = self._calc_key(auth_key, msg_key, True)
 
-        key_id = struct.pack("<Q", self.auth_key.key_id)
-        return key_id + msg_key + AES.encrypt_ige(data + padding, aes_key, aes_iv)
+        key_id = _PACK_Q(self.auth_key.key_id)
+        return b"".join((key_id, msg_key, AES.encrypt_ige(plaintext, aes_key, aes_iv)))
 
     def decrypt_message_data(self, body):
         """
@@ -164,7 +171,7 @@ class MTProtoState:
             raise SecurityError("Invalid encrypted message size")
 
         # TODO Check salt, session_id and sequence_number
-        key_id = struct.unpack("<Q", body[:8])[0]
+        key_id = _UNPACK_Q(body, 0)[0]
         if key_id != self.auth_key.key_id:
             raise SecurityError("Server replied with an invalid auth key")
 
@@ -174,7 +181,8 @@ class MTProtoState:
 
         # https://core.telegram.org/mtproto/security_guidelines
         # Sections "checking sha256 hash" and "message length"
-        our_key = sha256(self.auth_key.key[96 : 96 + 32] + body)
+        our_key = sha256(self.auth_key.key[96:128])
+        our_key.update(body)
         if msg_key != our_key.digest()[8:24]:
             raise SecurityError("Received msg_key doesn't match with expected one")
 

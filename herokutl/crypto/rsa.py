@@ -6,17 +6,47 @@ import os
 import struct
 from hashlib import sha1
 
-try:
-    import rsa
-    import rsa.core
-except ImportError:
-    rsa = None
-    raise ImportError('Missing module "rsa", please install via pip.')
-
 from ..tl import TLObject
 
-# {fingerprint: (Crypto.PublicKey.RSA._RSAobj, old)} dictionary
-_server_keys = {}
+_rsa = None
+_keys_loaded = False
+_keys_store = {}
+
+
+def _get_rsa():
+    global _rsa
+    if _rsa is None:
+        try:
+            import rsa as _rsa_mod
+            import rsa.core
+        except ImportError:
+            raise ImportError('Missing module "rsa", please install via pip.')
+        _rsa = _rsa_mod
+        globals()["rsa"] = _rsa_mod
+    return _rsa
+
+
+def _ensure_server_keys():
+    global _keys_loaded
+    if not _keys_loaded:
+        rsa_mod = _get_rsa()
+        for pub in _DEFAULT_NEW_KEYS:
+            key = rsa_mod.PublicKey.load_pkcs1(pub)
+            _keys_store[_compute_fingerprint(key)] = (key, False)
+        for pub in _DEFAULT_OLD_KEYS:
+            key = rsa_mod.PublicKey.load_pkcs1(pub)
+            _keys_store[_compute_fingerprint(key)] = (key, True)
+        _keys_loaded = True
+        globals().setdefault("_server_keys", _keys_store)
+    return globals()["_server_keys"]
+
+
+def __getattr__(name):
+    if name == "rsa":
+        return _get_rsa()
+    if name == "_server_keys":
+        return _ensure_server_keys()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def get_byte_array(integer):
@@ -50,9 +80,10 @@ def _compute_fingerprint(key):
 
 def add_key(pub, *, old):
     """Adds a new public key to be used when encrypting new data is needed"""
-    global _server_keys
-    key = rsa.PublicKey.load_pkcs1(pub)
-    _server_keys[_compute_fingerprint(key)] = (key, old)
+    server_keys = _ensure_server_keys()
+    rsa_mod = _get_rsa()
+    key = rsa_mod.PublicKey.load_pkcs1(pub)
+    server_keys[_compute_fingerprint(key)] = (key, old)
 
 
 def encrypt(fingerprint, data, *, use_old=False):
@@ -66,10 +97,12 @@ def encrypt(fingerprint, data, *, use_old=False):
     :return:
         the cipher text, or None if no key matching this fingerprint is found.
     """
-    global _server_keys
-    key, old = _server_keys.get(fingerprint, [None, None])
+    server_keys = _ensure_server_keys()
+    key, old = server_keys.get(fingerprint, (None, None))
     if (not key) or (old and not use_old):
         return None
+
+    rsa_mod = _get_rsa()
 
     # len(sha1.digest) is always 20, so we're left with 255 - 20 - x padding
     to_encrypt = sha1(data).digest() + data + os.urandom(235 - len(data))
@@ -77,15 +110,15 @@ def encrypt(fingerprint, data, *, use_old=False):
     # rsa module rsa.encrypt adds 11 bits for padding which we don't want
     # rsa module uses rsa.transform.bytes2int(to_encrypt), easier way:
     payload = int.from_bytes(to_encrypt, "big")
-    encrypted = rsa.core.encrypt_int(payload, key.e, key.n)
+    encrypted = rsa_mod.core.encrypt_int(payload, key.e, key.n)
     # rsa module uses transform.int2bytes(encrypted, keylength), easier:
     block = encrypted.to_bytes(256, "big")
     return block
 
 
-# Add default keys
+# Default keys (parsed lazily on first RSA operation)
 # https://github.com/DrKLO/Telegram/blob/a724d96e9c008b609fe188d122aa2922e40de5fc/TMessagesProj/jni/tgnet/Handshake.cpp#L356-L436
-for pub in (
+_DEFAULT_NEW_KEYS = (
     """-----BEGIN RSA PUBLIC KEY-----
 MIIBCgKCAQEAruw2yP/BCcsJliRoW5eBVBVle9dtjJw+OYED160Wybum9SXtBBLX
 riwt4rROd9csv0t0OHCaTmRqBcQ0J8fxhN6/cpR1GWgOZRUAiQxoMnlt0R93LCX/
@@ -118,11 +151,10 @@ fRLJbY08/Gp66KpQvy7g8w7VB8wlgePexW3pT13Ap6vuC+mQuJPyiHvSxjEKHgqe
 Pji9NP3tJUFQjcECqcm0yV7/2d0t/pbCm+ZH1sadZspQCEPPrtbkQBlvHb4OLiIW
 PGHKSMeRFvp3IWcmdJqXahxLCUS1Eh6MAQIDAQAB
 -----END RSA PUBLIC KEY-----""",
-):
-    add_key(pub, old=False)
+)
 
 
-for pub in (
+_DEFAULT_OLD_KEYS = (
     """-----BEGIN RSA PUBLIC KEY-----
 MIIBCgKCAQEAwVACPi9w23mF3tBkdZz+zwrzKOaaQdr01vAbU4E1pvkfj4sqDsm6
 lyDONS789sVoD/xCS9Y0hkkC3gtL1tSfTlgCMOOul9lcixlEKzwKENj1Yz/s7daS
@@ -155,5 +187,4 @@ qAqBdmI1iBGdQv/OQCBcbXIWCGDY2AsiqLhlGQfPOI7/vvKc188rTriocgUtoTUc
 WV9IMQmZmyZh/N7sMbGWQpt4NMchGpPGeJ2e5gHBjDnlIf2p1yZOYeUYrdbwcS0t
 UiggS4UeE8TzIuXFQxw7fzEIlmhIaq3FnwIDAQAB
 -----END RSA PUBLIC KEY-----""",
-):
-    add_key(pub, old=True)
+)

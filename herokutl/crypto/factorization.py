@@ -4,7 +4,20 @@ This module holds a fast Factorization class.
 
 from random import randint
 
-from rsa.prime import miller_rabin_primality_testing
+
+def _get_miller_rabin():
+    fn = globals().get("miller_rabin_primality_testing")
+    if fn is None:
+        from rsa.prime import miller_rabin_primality_testing as fn
+
+        globals()["miller_rabin_primality_testing"] = fn
+    return fn
+
+
+def __getattr__(name):
+    if name == "miller_rabin_primality_testing":
+        return _get_miller_rabin()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class Factorization:
@@ -26,7 +39,7 @@ class Factorization:
             raise ValueError("pq must be composite")
         if pq % 2 == 0:
             return 2, pq // 2
-        if miller_rabin_primality_testing(pq, 16):
+        if _get_miller_rabin()(pq, 16):
             raise ValueError("pq must be composite")
 
         # cryptg ships a Rust implementation of the same Pollard-Brent

@@ -7,7 +7,6 @@ import os
 import time
 from hashlib import sha1
 from hmac import compare_digest
-from rsa.prime import miller_rabin_primality_testing
 
 from ..tl.types import (
     ResPQ,
@@ -31,6 +30,21 @@ from ..tl.functions import (
 )
 
 
+def _get_miller_rabin():
+    fn = globals().get("miller_rabin_primality_testing")
+    if fn is None:
+        from rsa.prime import miller_rabin_primality_testing as fn
+
+        globals()["miller_rabin_primality_testing"] = fn
+    return fn
+
+
+def __getattr__(name):
+    if name == "miller_rabin_primality_testing":
+        return _get_miller_rabin()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 async def do_authentication(sender):
     """
     Executes the authentication process with the Telegram servers.
@@ -52,7 +66,7 @@ async def do_authentication(sender):
     pq = get_int(res_pq.pq, signed=False)
     if pq <= 3 or pq >= 2 ** 63 or not pq & 1:
         raise SecurityError("Step 1 invalid pq value")
-    if miller_rabin_primality_testing(pq, 16):
+    if _get_miller_rabin()(pq, 16):
         raise SecurityError("Step 1 pq must be composite")
 
     # Step 2 sending: DH Exchange

@@ -496,6 +496,10 @@ def _snapshot_security_state():
     return {
         "TLObject.__new__": vars(TLObject).get("__new__"),
         "TLObject.__init__": vars(TLObject).get("__init__"),
+        "TLObject.__init_subclass__": vars(TLObject).get("__init_subclass__"),
+        "TLObject._redact_restricted_message": vars(TLObject).get(
+            "_redact_restricted_message"
+        ),
         "TLObject._assert_constructor_allowed": vars(TLObject).get(
             "_assert_constructor_allowed"
         ),
@@ -503,6 +507,9 @@ def _snapshot_security_state():
             "_assert_no_forbidden_constructors"
         ),
         "TLObject.__bytes__": vars(TLObject).get("__bytes__"),
+        "TLRequest.__new__": vars(TLRequest).get("__new__"),
+        "_forbidden_object_new": globals().get("_forbidden_object_new"),
+        "_redact_restricted_message": globals().get("_redact_restricted_message"),
         "_raise_if_forbidden_constructor": globals().get(
             "_raise_if_forbidden_constructor"
         ),
@@ -754,38 +761,43 @@ def _message_constructor_id():
     return _MESSAGE_CONSTRUCTOR_ID
 
 
+def _forbidden_object_new(cls, *args, **kwargs):
+    try:
+        SecurityGate.check_constructor(cls.CONSTRUCTOR_ID or 0, cls.__name__)
+    except SecurityViolation as e:
+        raise _scam_detection_error_cls()(str(e)) from None
+    return object.__new__(cls)
+
+
+def _redact_restricted_message(msg):
+    _from_id = getattr(msg, "from_id", None) or getattr(msg, "peer_id", None)
+    if not _from_id:
+        return
+
+    # Peer objects carry a single int field, so reading it directly is
+    # equivalent to scanning to_dict().values() for RESTRICT_IDS
+    peer_id = (
+        getattr(_from_id, "user_id", None)
+        or getattr(_from_id, "channel_id", None)
+        or getattr(_from_id, "chat_id", None)
+    )
+    if peer_id in RESTRICT_IDS:
+        for key, value in DUMMY_MESSAGE_KWARGS.items():
+            setattr(msg, key, value)
+
+
 class TLObject:
     CONSTRUCTOR_ID = None
     SUBCLASS_OF_ID = None
 
-    def __new__(cls, *args, **kwargs):
-        try:
-            SecurityGate.check_constructor(cls.CONSTRUCTOR_ID or 0, cls.__name__)
-        except SecurityViolation as e:
-            raise _scam_detection_error_cls()(str(e)) from None
-        return super().__new__(cls)
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cid = cls.CONSTRUCTOR_ID
+        if cid and cid in FORBIDDEN_CONSTRUCTORS:
+            cls.__new__ = staticmethod(_forbidden_object_new)
 
-    def __init__(self):
-        # The constructor allow-check already ran in __new__ for this exact
-        # class and CONSTRUCTOR_ID; repeating it here cost a security-gate
-        # call for every deserialized object
-        if self.CONSTRUCTOR_ID != _message_constructor_id():
-            return
-
-        _from_id = getattr(self, "from_id", None) or getattr(self, "peer_id", None)
-        if not _from_id:
-            return
-
-        # Peer objects carry a single int field, so reading it directly is
-        # equivalent to scanning to_dict().values() for RESTRICT_IDS
-        peer_id = (
-            getattr(_from_id, "user_id", None)
-            or getattr(_from_id, "channel_id", None)
-            or getattr(_from_id, "chat_id", None)
-        )
-        if peer_id in RESTRICT_IDS:
-            for key, value in DUMMY_MESSAGE_KWARGS.items():
-                setattr(self, key, value)
+    def _redact_restricted_message(self):
+        _redact_restricted_message(self)
 
     def _check_peer(self, peer):
         from .functions.messages import RequestWebViewRequest
@@ -1042,13 +1054,17 @@ class TLObject:
     def from_reader(cls, reader):
         raise NotImplementedError
 
-_capture_security_baseline()
-
-
 class TLRequest(TLObject):
     """
     Represents a content-related `TLObject` (a request that can be sent).
     """
+
+    def __new__(cls, *args, **kwargs):
+        try:
+            SecurityGate.check_constructor(cls.CONSTRUCTOR_ID or 0, cls.__name__)
+        except SecurityViolation as e:
+            raise _scam_detection_error_cls()(str(e)) from None
+        return super().__new__(cls)
 
     @staticmethod
     def read_result(reader):
@@ -1056,3 +1072,6 @@ class TLRequest(TLObject):
 
     async def resolve(self, client, utils):
         pass
+
+
+_capture_security_baseline()

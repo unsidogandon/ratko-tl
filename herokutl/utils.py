@@ -9,14 +9,12 @@ import inspect
 import io
 import itertools
 import logging
-import mimetypes
 import os
 import pathlib
 import re
 import struct
 import warnings
 from collections import namedtuple
-from mimetypes import guess_extension
 from types import GeneratorType
 import typing  # skip merge
 
@@ -31,28 +29,46 @@ try:
 except ImportError:
     hachoir = None
 
-# Register some of the most common mime-types to avoid any issues.
-# See https://github.com/LonamiWebs/Telethon/issues/1096.
-mimetypes.add_type("image/png", ".png")
-mimetypes.add_type("image/jpeg", ".jpeg")
-mimetypes.add_type("image/webp", ".webp")
-mimetypes.add_type("image/gif", ".gif")
-mimetypes.add_type("image/bmp", ".bmp")
-mimetypes.add_type("image/x-tga", ".tga")
-mimetypes.add_type("image/tiff", ".tiff")
-mimetypes.add_type("image/vnd.adobe.photoshop", ".psd")
+_mimetypes_mod = None
 
-mimetypes.add_type("video/mp4", ".mp4")
-mimetypes.add_type("video/quicktime", ".mov")
-mimetypes.add_type("video/avi", ".avi")
 
-mimetypes.add_type("audio/mpeg", ".mp3")
-mimetypes.add_type("audio/m4a", ".m4a")
-mimetypes.add_type("audio/aac", ".aac")
-mimetypes.add_type("audio/ogg", ".ogg")
-mimetypes.add_type("audio/flac", ".flac")
+def _init_mimetypes():
+    global _mimetypes_mod
+    if _mimetypes_mod is None:
+        import mimetypes as _mt
 
-mimetypes.add_type("application/x-tgsticker", ".tgs")
+        # Register some of the most common mime-types to avoid any issues.
+        # See https://github.com/LonamiWebs/Telethon/issues/1096.
+        _mt.add_type("image/png", ".png")
+        _mt.add_type("image/jpeg", ".jpeg")
+        _mt.add_type("image/webp", ".webp")
+        _mt.add_type("image/gif", ".gif")
+        _mt.add_type("image/bmp", ".bmp")
+        _mt.add_type("image/x-tga", ".tga")
+        _mt.add_type("image/tiff", ".tiff")
+        _mt.add_type("image/vnd.adobe.photoshop", ".psd")
+
+        _mt.add_type("video/mp4", ".mp4")
+        _mt.add_type("video/quicktime", ".mov")
+        _mt.add_type("video/avi", ".avi")
+
+        _mt.add_type("audio/mpeg", ".mp3")
+        _mt.add_type("audio/m4a", ".m4a")
+        _mt.add_type("audio/aac", ".aac")
+        _mt.add_type("audio/ogg", ".ogg")
+        _mt.add_type("audio/flac", ".flac")
+
+        _mt.add_type("application/x-tgsticker", ".tgs")
+        _mimetypes_mod = _mt
+    return _mimetypes_mod
+
+
+def __getattr__(name):
+    if name == "mimetypes":
+        return _init_mimetypes()
+    if name == "guess_extension":
+        return _init_mimetypes().guess_extension
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 USERNAME_RE = re.compile(
     r"@|(?:https?://)?(?:www\.)?(?:telegram\.(?:me|dog)|t\.me)/(@|\+|joinchat/)?"
@@ -128,7 +144,7 @@ def get_extension(media):
             # Octet stream are just bytes, which have no default extension
             return ""
         else:
-            return guess_extension(media.mime_type) or ""
+            return _init_mimetypes().guess_extension(media.mime_type) or ""
 
     return ""
 
@@ -783,7 +799,7 @@ def get_attributes(
     # Note: ``file.name`` works for :tl:`InputFile` and some `IOBase` streams
     name = file if isinstance(file, str) else getattr(file, "name", "unnamed")
     if mime_type is None:
-        mime_type = mimetypes.guess_type(name)[0]
+        mime_type = _init_mimetypes().guess_type(name)[0]
 
     attr_dict = {
         types.DocumentAttributeFilename: types.DocumentAttributeFilename(
@@ -995,7 +1011,7 @@ def is_audio(file):
             return False
     else:
         file = "a" + ext
-        return (mimetypes.guess_type(file)[0] or "").startswith("audio/")
+        return (_init_mimetypes().guess_type(file)[0] or "").startswith("audio/")
 
 
 def is_video(file):
@@ -1009,7 +1025,7 @@ def is_video(file):
             return False
     else:
         file = "a" + ext
-        return (mimetypes.guess_type(file)[0] or "").startswith("video/")
+        return (_init_mimetypes().guess_type(file)[0] or "").startswith("video/")
 
 
 def is_list_like(obj):

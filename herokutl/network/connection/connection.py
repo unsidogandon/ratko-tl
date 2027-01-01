@@ -16,6 +16,8 @@ except ImportError:
 from ...errors import InvalidChecksumError, InvalidBufferError
 from ... import helpers
 
+_DISCONNECT_SENTINEL = object()
+
 
 class Connection(abc.ABC):
     """
@@ -50,6 +52,7 @@ class Connection(abc.ABC):
         self._obfuscation = None  # TcpObfuscated and MTProxy
         self._send_queue = asyncio.Queue(1)
         self._recv_queue = asyncio.Queue(1)
+        self._recv_waiters = [0]
         self._disconnect_event = asyncio.Event()
         self._disconnect_done = None
         self._disconnect_participants = ()
@@ -269,6 +272,7 @@ class Connection(abc.ABC):
         await self._connect(timeout=timeout, ssl=ssl)
         self._send_queue = asyncio.Queue(1)
         self._recv_queue = asyncio.Queue(1)
+        self._recv_waiters = [0]
         self._disconnect_event = asyncio.Event()
         self._connected = True
 
@@ -300,6 +304,11 @@ class Connection(abc.ABC):
 
         self._connected = False
         self._disconnect_event.set()
+        if self._recv_waiters[0] > 0:
+            try:
+                self._recv_queue.put_nowait((None, _DISCONNECT_SENTINEL))
+            except asyncio.QueueFull:
+                pass
 
         # Drain any queued outgoing packet so blocked `send()` callers wake
         # promptly and observe the disconnect instead of deadlocking forever.
@@ -410,8 +419,8 @@ class Connection(abc.ABC):
         This method returns a coroutine.
         """
         recv_queue = self._recv_queue
+        recv_waiters = self._recv_waiters
         disconnect_event = self._disconnect_event
-        loop = helpers.get_running_loop()
 
         while True:
             try:
@@ -420,31 +429,25 @@ class Connection(abc.ABC):
                 if not self._connected or disconnect_event.is_set():
                     raise ConnectionError("Not connected")
 
-                get_task = loop.create_task(recv_queue.get())
-                disc_task = loop.create_task(disconnect_event.wait())
+                recv_waiters[0] += 1
                 try:
-                    done, pending = await asyncio.wait(
-                        (get_task, disc_task),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                except BaseException:
-                    get_task.cancel()
-                    disc_task.cancel()
-                    await asyncio.gather(get_task, disc_task, return_exceptions=True)
-                    raise
+                    result, err = await recv_queue.get()
+                finally:
+                    recv_waiters[0] -= 1
 
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-
-                if get_task in done and not get_task.cancelled():
-                    result, err = get_task.result()
-                else:
+            if err is _DISCONNECT_SENTINEL:
+                if recv_waiters[0] > 0:
                     try:
-                        result, err = recv_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        raise ConnectionError("Not connected")
+                        recv_queue.put_nowait((None, _DISCONNECT_SENTINEL))
+                    except asyncio.QueueFull:
+                        pass
+                raise ConnectionError("Not connected")
+
+            if disconnect_event.is_set() and recv_waiters[0] > 0 and recv_queue.empty():
+                try:
+                    recv_queue.put_nowait((None, _DISCONNECT_SENTINEL))
+                except asyncio.QueueFull:
+                    pass
 
             if err:
                 raise err
