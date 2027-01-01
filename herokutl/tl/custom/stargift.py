@@ -1,3 +1,4 @@
+from .. import types
 from ..types import (
     TypeStarGift,
     TypePeer,
@@ -6,7 +7,6 @@ from ..types import (
     StarGift as RawStarGift,
     StarGiftUnique,
 )
-from ..types.payments import PaymentResult
 
 from typing import TYPE_CHECKING, Optional, List
 from datetime import datetime
@@ -463,7 +463,7 @@ class StarGift:
         self,
         keep_original_details: Optional[bool] = None,
         star_count: Optional[int] = None,
-    ) -> PaymentResult:
+    ) -> "types.payments.PaymentResult":
         return await self._client.upgrade_gift(
             owned_gift_id=str(self.msg_id),
             keep_original_details=keep_original_details,

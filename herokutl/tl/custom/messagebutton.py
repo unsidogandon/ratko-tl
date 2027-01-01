@@ -1,6 +1,5 @@
 from .. import types, functions
-from ... import password as pwd_mod
-from ...errors import BotResponseTimeoutError
+from ... import errors, password as pwd_mod
 
 try:
     import webbrowser
@@ -117,7 +116,7 @@ class MessageButton:
             )
             try:
                 return await self._client(req)
-            except BotResponseTimeoutError:
+            except errors.BotResponseTimeoutError:
                 return None
         elif isinstance(self.button.type, types.InlineButtonTypeSwitchInline):
             return await self._client(
@@ -136,7 +135,7 @@ class MessageButton:
             )
             try:
                 return await self._client(req)
-            except BotResponseTimeoutError:
+            except errors.BotResponseTimeoutError:
                 return None
         elif isinstance(self.button.type, types.ButtonTypeRequestPhone):
             if not share_phone:

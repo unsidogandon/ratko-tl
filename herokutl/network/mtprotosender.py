@@ -3,6 +3,7 @@ from asyncio.tasks import Task
 import collections
 import contextlib
 import struct
+import sys
 import datetime
 import time
 from typing import Any
@@ -25,7 +26,6 @@ from ..errors import (
 )
 from ..extensions import BinaryReader
 from ..tl.core import RpcResult, MessageContainer, GzipPacked
-from ..tl.functions.auth import LogOutRequest
 from ..tl.functions import PingRequest, DestroySessionRequest, DestroyAuthKeyRequest
 from ..tl.types import (
     MsgsAck,
@@ -40,7 +40,6 @@ from ..tl.types import (
     MsgsStateInfo,
     MsgsAllInfo,
     MsgResendReq,
-    upload,
     DestroySessionOk,
     DestroySessionNone,
     DestroyAuthKeyOk,
@@ -50,6 +49,24 @@ from ..tl.types import (
 from ..tl import types as _tl
 from ..crypto import AuthKey
 from ..helpers import retry_range
+
+
+# Constructor IDs for messages.* types handled in _store_own_updates()
+# (Layer 236 api.tl). Using constants avoids eagerly loading
+# herokutl.tl.types.messages on every non-update RPC response.
+_AFFECTED_UPDATE_LIKE_IDS = frozenset(
+    (
+        0xB45C69D1,  # messages.affectedHistory
+        0x84D19185,  # messages.affectedMessages
+        0xEF8D3E6C,  # messages.affectedFoundMessages
+    )
+)
+_NESTED_UPDATES_CONSTRUCTOR_IDS = frozenset(
+    (
+        0x7F5DEFA6,  # messages.invitedUsers
+        0x445663A7,  # messages.chatInviteJoinResultOk
+    )
+)
 
 
 class MTProtoSender:
@@ -802,7 +819,7 @@ class MTProtoSender:
             else:
                 try:
                     with BinaryReader(rpc_result.body) as reader:
-                        if not isinstance(reader.tgread_object(), upload.File):
+                        if not isinstance(reader.tgread_object(), _tl.upload.File):
                             raise ValueError("Not an upload.File")
                 except (TypeNotFoundError, ValueError):
                     self._log.info(
@@ -889,21 +906,17 @@ class MTProtoSender:
                 _tl.UpdateShortSentMessage.CONSTRUCTOR_ID,
             )
         ),
-        _update_like_ids=frozenset(
-            (
-                _tl.messages.AffectedHistory.CONSTRUCTOR_ID,
-                _tl.messages.AffectedMessages.CONSTRUCTOR_ID,
-                _tl.messages.AffectedFoundMessages.CONSTRUCTOR_ID,
-            )
-        ),
+        _update_like_ids=_AFFECTED_UPDATE_LIKE_IDS,
+        _nested_update_ids=_NESTED_UPDATES_CONSTRUCTOR_IDS,
     ):
         try:
-            if obj.CONSTRUCTOR_ID in _update_ids:
+            cid = obj.CONSTRUCTOR_ID
+            if cid in _update_ids:
                 obj._self_outgoing = (
                     True  # flag to only process, but not dispatch these
                 )
                 self._updates_queue.put_nowait(obj)
-            elif obj.CONSTRUCTOR_ID in _update_like_ids:
+            elif cid in _update_like_ids:
                 # Ugly "hack" (?) - otherwise bots reliably detect gaps when deleting messages.
                 #
                 # Note: the `date` being `None` is used to check for `updatesTooLong`, so epoch
@@ -921,10 +934,7 @@ class MTProtoSender:
                 )
                 upd._self_outgoing = True
                 self._updates_queue.put_nowait(upd)
-            elif obj.CONSTRUCTOR_ID == _tl.messages.InvitedUsers.CONSTRUCTOR_ID:
-                obj.updates._self_outgoing = True
-                self._updates_queue.put_nowait(obj.updates)
-            elif obj.CONSTRUCTOR_ID == _tl.messages.ChatInviteJoinResultOk.CONSTRUCTOR_ID:
+            elif cid in _nested_update_ids:
                 obj.updates._self_outgoing = True
                 self._updates_queue.put_nowait(obj.updates)
 
@@ -1052,9 +1062,13 @@ class MTProtoSender:
         """
         ack = message.obj
         self._log.debug("Handling acknowledge for %s", str(ack.msg_ids))
+        auth_mod = sys.modules.get("herokutl.tl.functions.auth")
+        if auth_mod is None:
+            return
+        logout_cls = auth_mod.LogOutRequest
         for msg_id in ack.msg_ids:
             state = self._pending_state.get(msg_id)
-            if state and isinstance(state.request, LogOutRequest):
+            if state and isinstance(state.request, logout_cls):
                 del self._pending_state[msg_id]
                 if not state.future.done():
                     state.future.set_result(True)

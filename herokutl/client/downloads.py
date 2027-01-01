@@ -621,7 +621,7 @@ class DownloadMethods:
         key: bytes = None,
         iv: bytes = None,
         msg_data: tuple = None,
-        cdn_redirect: types.upload.FileCdnRedirect = None
+        cdn_redirect: "types.upload.FileCdnRedirect" = None
     ) -> typing.Optional[bytes]:
         if not part_size_kb:
             if not file_size:
@@ -809,7 +809,7 @@ class DownloadMethods:
         file_size: int = None,
         dc_id: int = None,
         msg_data: tuple = None,
-        cdn_redirect: types.upload.FileCdnRedirect = None
+        cdn_redirect: "types.upload.FileCdnRedirect" = None
     ):
         info = utils._get_file_info(file)
         if info.dc_id is not None:

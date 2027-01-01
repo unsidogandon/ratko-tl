@@ -70,13 +70,36 @@ def _write_modules(out_dir, depth, kind, namespace_tlobjects, type_constructors)
                 "from typing import Optional, List, " "Union, TYPE_CHECKING"
             )
 
-            # Add the relative imports to the namespaces,
+            # Expose namespace submodules lazily via PEP 562 __getattr__
             # unless we already are in a namespace.
+            submodules = []
             if not ns:
-                builder.writeln(
-                    "from . import {}",
-                    ", ".join(sorted(x for x in namespace_tlobjects.keys() if x)),
-                )
+                submodules = sorted(x for x in namespace_tlobjects.keys() if x)
+                if submodules:
+                    builder.writeln("import importlib as _importlib")
+                    builder.writeln()
+                    builder.writeln("_SUBMODULES = frozenset((")
+                    builder.current_indent += 1
+                    for submod in submodules:
+                        builder.writeln("{!r},", submod)
+                    builder.current_indent -= 1
+                    builder.writeln("))")
+                    builder.writeln()
+                    builder.writeln("def __getattr__(name):")
+                    builder.writeln("if name in _SUBMODULES:")
+                    builder.writeln(
+                        'mod = _importlib.import_module(f".{name}", __name__)'
+                    )
+                    builder.writeln("globals()[name] = mod")
+                    builder.writeln("return mod")
+                    builder.current_indent -= 1
+                    builder.writeln(
+                        'raise AttributeError(f"module {__name__!r} has no attribute {name!r}")'
+                    )
+                    builder.end_block()
+                    builder.writeln("def __dir__():")
+                    builder.writeln("return sorted(set(globals()) | _SUBMODULES)")
+                    builder.end_block()
 
             # Import 'os' for those needing access to 'os.urandom()'
             # Currently only 'random_id' needs 'os' to be imported,
@@ -156,8 +179,10 @@ def _write_modules(out_dir, depth, kind, namespace_tlobjects, type_constructors)
                         imports[import_space].add("Type{}".format(name))
 
             # Add imports required for type checking
-            if imports:
+            if imports or (not ns and submodules):
                 builder.writeln("if TYPE_CHECKING:")
+                if not ns and submodules:
+                    builder.writeln("from . import {}", ", ".join(submodules))
                 for namespace, names in imports.items():
                     builder.writeln(
                         "from {} import {}", namespace, ", ".join(sorted(names))
@@ -174,6 +199,15 @@ def _write_modules(out_dir, depth, kind, namespace_tlobjects, type_constructors)
             builder.writeln()
             for line in type_defs:
                 builder.writeln(line)
+
+            if not ns and submodules:
+                builder.writeln()
+                builder.writeln(
+                    "__all__ = sorted("
+                    "{name for name in globals() if not name.startswith('_')}"
+                    " | _SUBMODULES"
+                    ")"
+                )
 
 
 def _write_source_code(tlobject, kind, builder, type_constructors):
@@ -683,30 +717,346 @@ def _write_all_tlobjects(tlobjects, layer, builder):
     builder.writeln(AUTO_GEN_NOTICE)
     builder.writeln()
 
-    builder.writeln("from . import types, functions")
+    builder.writeln("from collections.abc import KeysView as _KeysView")
+    builder.writeln("import importlib as _importlib")
+    builder.writeln("import threading as _threading")
+    builder.writeln("from types import MappingProxyType as _MappingProxyType")
     builder.writeln()
 
     # Create a constant variable to indicate which layer this is
     builder.writeln("LAYER = {}", layer)
     builder.writeln()
 
-    # Then create the dictionary containing constructor_id: class
-    builder.writeln("tlobjects = {")
+    builder.out_stream.write(
+        """_PACKAGE = __package__
+_MISSING = object()
+
+_dict_get = dict.get
+_dict_setitem = dict.__setitem__
+_dict_delitem = dict.__delitem__
+_dict_contains = dict.__contains__
+_dict_len = dict.__len__
+_dict_iter = dict.__iter__
+_dict_pop = dict.pop
+_dict_clear = dict.clear
+_dict_copy = dict.copy
+_dict_values = dict.values
+_dict_items = dict.items
+_dict_eq = dict.__eq__
+_dict_repr = dict.__repr__
+
+
+class _LazyKeysView(_KeysView):
+    __slots__ = ()
+
+    def __reversed__(self):
+        return reversed(self._mapping)
+
+    @property
+    def mapping(self):
+        return _MappingProxyType(self._mapping)
+
+
+class _LazyTLObjects(dict):
+    __slots__ = ("_specs", "_lock")
+
+    def __new__(cls, *args, **kwargs):
+        obj = super().__new__(cls)
+        obj._specs = {}
+        obj._lock = _threading.RLock()
+        return obj
+
+    def __init__(self, specs=()):
+        super().__init__()
+        self._specs = dict(specs)
+
+    def _resolve(self, key):
+        with self._lock:
+            val = _dict_get(self, key, _MISSING)
+            if val is not _MISSING:
+                return val
+            spec = self._specs.get(key)
+            if spec is None:
+                return _MISSING
+        mod_name, cls_name = spec
+        mod = _importlib.import_module(mod_name, _PACKAGE)
+        cls = getattr(mod, cls_name)
+        with self._lock:
+            val = _dict_get(self, key, _MISSING)
+            if val is not _MISSING:
+                return val
+            if key not in self._specs:
+                return _MISSING
+            _dict_setitem(self, key, cls)
+            self._specs.pop(key, None)
+            return cls
+
+    def _materialize(self):
+        while True:
+            with self._lock:
+                if not self._specs:
+                    return
+                pending = tuple(self._specs.items())
+            mods = {}
+            resolved = []
+            for key, (mod_name, cls_name) in pending:
+                mod = mods.get(mod_name)
+                if mod is None:
+                    mod = _importlib.import_module(mod_name, _PACKAGE)
+                    mods[mod_name] = mod
+                resolved.append((key, getattr(mod, cls_name)))
+            with self._lock:
+                for key, cls in resolved:
+                    if key in self._specs:
+                        if not _dict_contains(self, key):
+                            _dict_setitem(self, key, cls)
+                        self._specs.pop(key, None)
+
+    def __missing__(self, key):
+        val = self._resolve(key)
+        if val is _MISSING:
+            raise KeyError(key)
+        return val
+
+    def get(self, key, default=None):
+        val = _dict_get(self, key, _MISSING)
+        if val is not _MISSING:
+            return val
+        val = self._resolve(key)
+        return default if val is _MISSING else val
+
+    def __contains__(self, key):
+        if _dict_contains(self, key):
+            return True
+        with self._lock:
+            return _dict_contains(self, key) or key in self._specs
+
+    def __len__(self):
+        with self._lock:
+            return _dict_len(self) + len(self._specs)
+
+    def __bool__(self):
+        with self._lock:
+            return bool(_dict_len(self) or self._specs)
+
+    def _snapshot_keys(self):
+        with self._lock:
+            if not self._specs:
+                return tuple(_dict_iter(self))
+            return tuple(_dict_iter(self)) + tuple(self._specs)
+
+    def __iter__(self):
+        return iter(self._snapshot_keys())
+
+    def __reversed__(self):
+        return reversed(self._snapshot_keys())
+
+    def keys(self):
+        return _LazyKeysView(self)
+
+    def values(self):
+        self._materialize()
+        return _dict_values(self)
+
+    def items(self):
+        self._materialize()
+        return _dict_items(self)
+
+    def copy(self):
+        self._materialize()
+        with self._lock:
+            return _dict_copy(self)
+
+    def __copy__(self):
+        with self._lock:
+            clone = type(self).__new__(type(self))
+            clone._specs = self._specs.copy()
+            for k, v in _dict_items(self):
+                _dict_setitem(clone, k, v)
+            return clone
+
+    def __reduce_ex__(self, protocol):
+        with self._lock:
+            specs_copy = self._specs.copy()
+            resolved_items = list(_dict_items(self))
+        dictiter = iter(resolved_items) if resolved_items else None
+        return (type(self), (specs_copy,), None, None, dictiter)
+
+    def __setitem__(self, key, value):
+        with self._lock:
+            self._specs.pop(key, None)
+            _dict_setitem(self, key, value)
+
+    def __delitem__(self, key):
+        with self._lock:
+            in_dict = _dict_contains(self, key)
+            in_specs = key in self._specs
+            if not in_dict and not in_specs:
+                raise KeyError(key)
+            if in_dict:
+                _dict_delitem(self, key)
+            if in_specs:
+                self._specs.pop(key, None)
+
+    def pop(self, key, *args):
+        if len(args) > 1:
+            raise TypeError(
+                f"pop expected at most 2 arguments, got {1 + len(args)}"
+            )
+        with self._lock:
+            val = _dict_pop(self, key, _MISSING)
+            if val is not _MISSING:
+                self._specs.pop(key, None)
+                return val
+            spec = self._specs.pop(key, None)
+        if spec is not None:
+            mod_name, cls_name = spec
+            mod = _importlib.import_module(mod_name, _PACKAGE)
+            return getattr(mod, cls_name)
+        if args:
+            return args[0]
+        raise KeyError(key)
+
+    def popitem(self):
+        with self._lock:
+            if _dict_len(self):
+                return super().popitem()
+            if self._specs:
+                key, spec = self._specs.popitem()
+            else:
+                raise KeyError("popitem(): dictionary is empty")
+        mod_name, cls_name = spec
+        mod = _importlib.import_module(mod_name, _PACKAGE)
+        return key, getattr(mod, cls_name)
+
+    def clear(self):
+        with self._lock:
+            self._specs.clear()
+            _dict_clear(self)
+
+    def setdefault(self, key, default=None):
+        val = _dict_get(self, key, _MISSING)
+        if val is not _MISSING:
+            return val
+        while True:
+            with self._lock:
+                val = _dict_get(self, key, _MISSING)
+                if val is not _MISSING:
+                    return val
+                spec = self._specs.get(key)
+                if spec is None:
+                    _dict_setitem(self, key, default)
+                    return default
+            mod_name, cls_name = spec
+            mod = _importlib.import_module(mod_name, _PACKAGE)
+            cls = getattr(mod, cls_name)
+            with self._lock:
+                val = _dict_get(self, key, _MISSING)
+                if val is not _MISSING:
+                    return val
+                if key in self._specs:
+                    _dict_setitem(self, key, cls)
+                    self._specs.pop(key, None)
+                    return cls
+
+    def update(self, *args, **kwargs):
+        if len(args) > 1:
+            raise TypeError(
+                f"update expected at most 1 argument, got {len(args)}"
+            )
+        items = []
+        if args:
+            other = args[0]
+            if isinstance(other, _LazyTLObjects):
+                other._materialize()
+            if hasattr(other, "keys"):
+                for k in other.keys():
+                    items.append((k, other[k]))
+            else:
+                for k, v in other:
+                    items.append((k, v))
+        if kwargs:
+            items.extend(kwargs.items())
+        if items:
+            with self._lock:
+                for k, v in items:
+                    self._specs.pop(k, None)
+                    _dict_setitem(self, k, v)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def __or__(self, other):
+        if not isinstance(other, dict):
+            return NotImplemented
+        self._materialize()
+        if isinstance(other, _LazyTLObjects):
+            other._materialize()
+            with other._lock:
+                other_copy = _dict_copy(other)
+        else:
+            other_copy = other
+        with self._lock:
+            return _dict_copy(self) | other_copy
+
+    def __ror__(self, other):
+        if not isinstance(other, dict):
+            return NotImplemented
+        self._materialize()
+        with self._lock:
+            return other | _dict_copy(self)
+
+    def __eq__(self, other):
+        if other is self:
+            return True
+        if not isinstance(other, dict):
+            return NotImplemented
+        if len(self) != len(other):
+            return False
+        self._materialize()
+        if isinstance(other, _LazyTLObjects):
+            other._materialize()
+            with other._lock:
+                other_cmp = _dict_copy(other)
+        else:
+            other_cmp = other
+        with self._lock:
+            return _dict_eq(self, other_cmp)
+
+    def __ne__(self, other):
+        res = self.__eq__(other)
+        return NotImplemented if res is NotImplemented else not res
+
+    def __repr__(self):
+        self._materialize()
+        with self._lock:
+            return _dict_repr(self)
+
+
+"""
+    )
+
+    # Compact constructor_id -> (relative_module_name, class_name) lookup table
+    builder.writeln("_TLOBJECTS_SPECS = {")
     builder.current_indent += 1
 
-    # Fill the dictionary (0x1a2b3c4f: tl.full.type.path.Class)
     tlobjects.sort(key=lambda x: x.name)
     for tlobject in tlobjects:
-        builder.write("{:#010x}: ", tlobject.id)
-        builder.write("functions" if tlobject.is_function else "types")
-
+        mod_name = ".functions" if tlobject.is_function else ".types"
         if tlobject.namespace:
-            builder.write(".{}", tlobject.namespace)
-
-        builder.writeln(".{},", tlobject.class_name)
+            mod_name = "{}.{}".format(mod_name, tlobject.namespace)
+        builder.writeln(
+            "{:#010x}: ({!r}, {!r}),",
+            tlobject.id,
+            mod_name,
+            tlobject.class_name,
+        )
 
     builder.current_indent -= 1
     builder.writeln("}")
+    builder.writeln()
+    builder.writeln("tlobjects = _LazyTLObjects(_TLOBJECTS_SPECS)")
 
 
 def generate_tlobjects(tlobjects, layer, import_depth, output_dir):

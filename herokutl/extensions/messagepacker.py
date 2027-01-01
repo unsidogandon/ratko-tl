@@ -7,14 +7,30 @@ import struct
 from ..tl import TLRequest
 from ..tl.core.messagecontainer import MessageContainer
 from ..tl.core.tlmessage import TLMessage
-from ..tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
 
 _packer_security_logger = logging.getLogger(__name__)
 
-# Requests whose bodies consist of raw media bytes (upload file parts).
+# Requests whose bodies consist of raw media bytes (upload file parts:
+# upload.saveFilePart#b304a621, upload.saveBigFilePart#de7b673d).
 # Such payloads are already incompressible, so attempting to gzip them
-# can never shrink the body and only wastes CPU on every sent part
-_NO_COMPRESS_REQUESTS = (SaveFilePartRequest, SaveBigFilePartRequest)
+# can never shrink the body and only wastes CPU on every sent part.
+# Match by CONSTRUCTOR_ID so importing MessagePacker does not eagerly load
+# herokutl.tl.functions.upload; _NO_COMPRESS_REQUESTS stays lazily exposed via
+# PEP 562 __getattr__ for callers and tests expecting the tuple of classes.
+_NO_COMPRESS_CONSTRUCTOR_IDS = frozenset((0xB304A621, 0xDE7B673D))
+
+
+def __getattr__(name):
+    if name == "_NO_COMPRESS_REQUESTS":
+        from ..tl.functions.upload import (
+            SaveBigFilePartRequest,
+            SaveFilePartRequest,
+        )
+
+        val = (SaveFilePartRequest, SaveBigFilePartRequest)
+        globals()["_NO_COMPRESS_REQUESTS"] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _unwrap_request(request):
@@ -97,8 +113,9 @@ class MessagePacker:
                     state.data,
                     isinstance(state.request, TLRequest),
                     after_id=state.after.msg_id if state.after else None,
-                    compress=not isinstance(
-                        _unwrap_request(state.request), _NO_COMPRESS_REQUESTS
+                    compress=(
+                        getattr(_unwrap_request(state.request), "CONSTRUCTOR_ID", None)
+                        not in _NO_COMPRESS_CONSTRUCTOR_IDS
                     ),
                 )
                 batch.append(state)
