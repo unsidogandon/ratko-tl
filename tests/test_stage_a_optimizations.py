@@ -48,8 +48,15 @@ class _Loggers(dict):
 
 class LazyImportsTests(unittest.TestCase):
     def test_cold_import_herokutl_defers_heavy_crypto_and_mimetypes(self):
+        import herokutl as _hk
+
+        herokutl_parent = os.path.dirname(
+            os.path.dirname(os.path.abspath(_hk.__file__))
+        )
         code = (
-            "import json, sys, herokutl; "
+            f"import sys; _p = {herokutl_parent!r}\n"
+            "if _p not in sys.path: sys.path.insert(0, _p)\n"
+            "import json, herokutl; "
             "print(json.dumps({"
             "'cryptg': 'cryptg' in sys.modules, "
             "'libssl': 'herokutl.crypto.libssl' in sys.modules, "
@@ -59,7 +66,11 @@ class LazyImportsTests(unittest.TestCase):
             "'mimetypes': 'mimetypes' in sys.modules"
             "}))"
         )
-        out = subprocess.check_output([sys.executable, "-c", code], text=True).strip()
+        out = subprocess.check_output(
+            [sys.executable, "-I", "-c", code],
+            cwd=tempfile.gettempdir(),
+            text=True,
+        ).strip()
         import json
 
         loaded = json.loads(out)

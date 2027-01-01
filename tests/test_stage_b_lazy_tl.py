@@ -7,6 +7,7 @@ import pickle
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import typing
 import unittest
@@ -40,14 +41,17 @@ from herokutl.tl.patched import Message as PatchedMessage
 
 
 def _run_fresh(code: str) -> dict:
-    """Execute *code* in an isolated child Python process using the same sys.path."""
-    env = os.environ.copy()
+    """Execute *code* in an isolated child Python process using the same herokutl install."""
     herokutl_parent = os.path.dirname(os.path.dirname(os.path.abspath(herokutl.__file__)))
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        herokutl_parent if not existing_pp else herokutl_parent + os.pathsep + existing_pp
+    preamble = (
+        f"import sys; _p = {herokutl_parent!r}\n"
+        "if _p not in sys.path: sys.path.insert(0, _p)\n"
     )
-    out = subprocess.check_output([sys.executable, "-c", code], env=env, text=True)
+    out = subprocess.check_output(
+        [sys.executable, "-I", "-c", preamble + code],
+        cwd=tempfile.gettempdir(),
+        text=True,
+    )
     return json.loads(out.strip())
 
 
